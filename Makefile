@@ -1,5 +1,5 @@
 EE_BIN = boxing.elf
-EE_OBJS = main.o audsrv_irx.o music.o
+EE_OBJS = main.o audsrv_irx.o
 EE_INCS += -I$(PS2DEV)/gsKit/include
 EE_LDFLAGS += -L$(PS2DEV)/gsKit/lib
 EE_LIBS = -lgskit -ldmakit -laudsrv -lpad -lm -lc -lkernel
@@ -10,8 +10,8 @@ all: $(EE_BIN)
 audsrv_irx.c:
 	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/audsrv.irx audsrv_irx.c audsrv_irx
 
-music.o: music.S music.raw
-	$(EE_CC) -c music.S -o music.o
+# La musica (music.raw) se embebe desde main.c con .incbin
+main.o: music.raw
 
 # ISO booteable para PCSX2 / NetherSX2
 iso: $(EE_BIN)
