@@ -1,10 +1,18 @@
 EE_BIN = boxing.elf
-EE_OBJS = main.o
+EE_OBJS = main.o audsrv_irx.o music.o
 EE_INCS += -I$(PS2DEV)/gsKit/include
 EE_LDFLAGS += -L$(PS2DEV)/gsKit/lib
-EE_LIBS = -lgskit -ldmakit -lpad -lm -lc -lkernel
+EE_LIBS = -lgskit -ldmakit -laudsrv -lpad -lm -lc -lkernel
 
 all: $(EE_BIN)
+
+# Modulo IOP de audio embebido en el ELF
+audsrv_irx.c:
+	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/audsrv.irx audsrv_irx.c audsrv_irx
+
+# Musica (PCM crudo 22050 Hz mono 16 bit) embebida en el ELF
+music.o: music.raw
+	$(EE_OBJCOPY) -I binary -O elf32-littlemips -B mips:5900 music.raw music.o
 
 # ISO booteable para PCSX2 / NetherSX2
 iso: $(EE_BIN)
@@ -14,7 +22,7 @@ iso: $(EE_BIN)
 	mkisofs -iso-level 1 -V BOXING -o boxing.iso iso
 
 clean:
-	rm -f $(EE_BIN) $(EE_OBJS) boxing.iso
+	rm -f $(EE_BIN) $(EE_OBJS) audsrv_irx.c boxing.iso
 	rm -rf iso
 
 include $(PS2SDK)/samples/Makefile.pref
