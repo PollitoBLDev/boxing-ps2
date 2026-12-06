@@ -1,5 +1,7 @@
 EE_BIN = boxing.elf
 EE_OBJS = main.o
+EE_INCS += -I$(PS2DEV)/gsKit/include
+EE_LDFLAGS += -L$(PS2DEV)/gsKit/lib
 EE_LIBS = -lgskit -ldmakit -lpad -lm -lc -lkernel
 
 all: $(EE_BIN)
