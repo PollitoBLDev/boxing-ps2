@@ -338,8 +338,9 @@ static void audio_update(void) {
 
 static void audio_setup(void) {
     int ret = 0;
-    SifLoadModule("rom0:LIBSD", 0, NULL);
-    SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, &ret);
+    int id1 = SifLoadModule("rom0:LIBSD", 0, NULL);
+    int id2 = SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, &ret);
+    if (id1 < 0 || id2 < 0) { audio_ok = 0; return; }
     if (audsrv_init() != 0) { audio_ok = 0; return; }
     struct audsrv_fmt_t fmt;
     fmt.freq = RATE;
@@ -942,6 +943,16 @@ static void render_view(int me, int vx, int vy, int vw, int vh) {
     gsKit_queue_exec(gs);
 }
 
+static void show_status(const char *a, const char *b) {
+    for (int i = 0; i < 2; i++) {
+        gsKit_clear(gs, GS_SETREG_RGBAQ(0x14, 0x06, 0x06, 0x00, 0x00));
+        draw_text_c(gs->Width * 0.5f, gs->Height * 0.40f, 4, a, C(255, 255, 255));
+        if (b) draw_text_c(gs->Width * 0.5f, gs->Height * 0.40f + 60, 2, b, C(255, 200, 80));
+        gsKit_queue_exec(gs);
+        gsKit_sync_flip(gs);
+    }
+}
+
 // ================================================================ main
 int main(void) {
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC, D_CTRL_STD_OFF,
@@ -956,10 +967,26 @@ int main(void) {
     gsKit_mode_switch(gs, GS_ONESHOT);
 
     srand(1234);
+    show_status("BOXING PS2", "INICIANDO...");
     pad_setup();
-    audio_setup();
+
+    // Espera corta: si mantienes L1 al iniciar, se desactiva el audio
+    int skipAudio = 0;
+    for (int i = 0; i < 60; i++) {
+        PadState pp;
+        pad_read(0, &pp);
+        if (pp.btn & PAD_L1) skipAudio = 1;
+        if (i % 20 == 0) show_status("BOXING PS2", "L1 = SIN AUDIO");
+        else gsKit_sync_flip(gs);
+    }
+    if (!skipAudio) {
+        show_status("CARGANDO AUDIO", "SI SE QUEDA AQUI, REINICIA CON L1");
+        audio_setup();
+    }
+    show_status("CARGANDO SONIDOS", audio_ok ? "AUDIO OK" : "SIN AUDIO");
     sfx_init();
     music_init();
+    show_status("LISTO", audio_ok ? "AUDIO OK" : "SIN AUDIO");
 
     twoPlayer = 0;
     reset_match();
