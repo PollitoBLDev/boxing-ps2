@@ -336,12 +336,37 @@ static void audio_update(void) {
     }
 }
 
+#ifndef AUDSRV_IRX
+#define AUDSRV_IRX 0x870884
+#endif
+static char audio_msg[64] = "";
+
 static void audio_setup(void) {
-    int ret = 0;
+    int ret = -99;
     int id1 = SifLoadModule("rom0:LIBSD", 0, NULL);
     int id2 = SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, &ret);
+    snprintf(audio_msg, sizeof(audio_msg), "I1:%d I2:%d R:%d", id1, id2, ret);
     if (id1 < 0 || id2 < 0) { audio_ok = 0; return; }
-    if (audsrv_init() != 0) { audio_ok = 0; return; }
+
+    // Esperar (con limite) a que el servidor de audio del IOP este listo.
+    // audsrv_init() se queda esperando para siempre si no lo esta.
+    static SifRpcClientData_t cd __attribute__((aligned(64)));
+    int found = 0;
+    for (int i = 0; i < 240 && !found; i++) {
+        memset(&cd, 0, sizeof(cd));
+        if (SifBindRpc(&cd, AUDSRV_IRX, 0) >= 0 && cd.server != 0) found = 1;
+        else gsKit_vsync_wait();
+    }
+    if (!found) {
+        strncat(audio_msg, " SIN SERVIDOR", sizeof(audio_msg) - strlen(audio_msg) - 1);
+        audio_ok = 0;
+        return;
+    }
+    if (audsrv_init() != 0) {
+        strncat(audio_msg, " INIT FALLO", sizeof(audio_msg) - strlen(audio_msg) - 1);
+        audio_ok = 0;
+        return;
+    }
     struct audsrv_fmt_t fmt;
     fmt.freq = RATE;
     fmt.bits = 16;
@@ -980,13 +1005,20 @@ int main(void) {
         else gsKit_sync_flip(gs);
     }
     if (!skipAudio) {
-        show_status("CARGANDO AUDIO", "SI SE QUEDA AQUI, REINICIA CON L1");
+        show_status("CARGANDO AUDIO", "ESPERA UNOS SEGUNDOS");
         audio_setup();
     }
     show_status("CARGANDO SONIDOS", audio_ok ? "AUDIO OK" : "SIN AUDIO");
     sfx_init();
     music_init();
-    show_status("LISTO", audio_ok ? "AUDIO OK" : "SIN AUDIO");
+    show_status("LISTO", audio_ok ? "AUDIO OK" : (audio_msg[0] ? audio_msg : "SIN AUDIO"));
+    if (!audio_ok && !skipAudio) {
+        // dejar el mensaje visible unos 4 segundos para poder leerlo
+        for (int i = 0; i < 8; i++) {
+            show_status("SIN AUDIO", audio_msg);
+            for (int k = 0; k < 28; k++) gsKit_vsync_wait();
+        }
+    }
 
     twoPlayer = 0;
     reset_match();
