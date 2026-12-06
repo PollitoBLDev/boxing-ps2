@@ -10,9 +10,8 @@ all: $(EE_BIN)
 audsrv_irx.c:
 	$(PS2SDK)/bin/bin2c $(PS2SDK)/iop/irx/audsrv.irx audsrv_irx.c audsrv_irx
 
-# Musica (PCM crudo 22050 Hz mono 16 bit) embebida en el ELF
-music.o: music.raw
-	$(EE_OBJCOPY) -I binary -O elf32-littlemips -B mips:5900 music.raw music.o
+music.o: music.S music.raw
+	$(EE_CC) -c music.S -o music.o
 
 # ISO booteable para PCSX2 / NetherSX2
 iso: $(EE_BIN)
