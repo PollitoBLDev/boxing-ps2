@@ -25,6 +25,11 @@
 // IRX embebido (se genera en el Makefile con bin2c)
 extern unsigned char audsrv_irx[];
 extern unsigned int size_audsrv_irx;
+#ifdef HAVE_FREESD
+extern unsigned char freesd_irx[];
+extern unsigned int size_freesd_irx;
+#endif
+static int useFreesd = 0;
 // Musica embebida (se genera en el Makefile con objcopy)
 extern const unsigned char _binary_music_raw_start[];
 extern const unsigned char _binary_music_raw_end[];
@@ -343,9 +348,19 @@ static char audio_msg[64] = "";
 
 static void audio_setup(void) {
     int ret = -99;
-    int id1 = SifLoadModule("rom0:LIBSD", 0, NULL);
+    int id1;
+    if (useFreesd) {
+#ifdef HAVE_FREESD
+        int r0 = 0;
+        id1 = SifExecModuleBuffer(freesd_irx, size_freesd_irx, 0, NULL, &r0);
+#else
+        id1 = -777;
+#endif
+    } else {
+        id1 = SifLoadModule("rom0:LIBSD", 0, NULL);
+    }
     int id2 = SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, &ret);
-    snprintf(audio_msg, sizeof(audio_msg), "I1:%d I2:%d R:%d", id1, id2, ret);
+    snprintf(audio_msg, sizeof(audio_msg), "%s I1:%d I2:%d R:%d", useFreesd ? "ALT" : "BIOS", id1, id2, ret);
     if (id1 < 0 || id2 < 0) { audio_ok = 0; return; }
 
     // Esperar (con limite) a que el servidor de audio del IOP este listo.
@@ -1001,7 +1016,8 @@ int main(void) {
         PadState pp;
         pad_read(0, &pp);
         if (pp.btn & PAD_L1) skipAudio = 1;
-        if (i % 20 == 0) show_status("BOXING PS2", "L1 = SIN AUDIO");
+        if (pp.btn & PAD_R1) useFreesd = 1;
+        if (i % 20 == 0) show_status("BOXING PS2", "L1 SIN AUDIO  R1 AUDIO ALT");
         else gsKit_sync_flip(gs);
     }
     if (!skipAudio) {
@@ -1015,7 +1031,7 @@ int main(void) {
     if (!audio_ok && !skipAudio) {
         // dejar el mensaje visible unos 4 segundos para poder leerlo
         for (int i = 0; i < 8; i++) {
-            show_status("SIN AUDIO", audio_msg);
+            show_status("SIN AUDIO", (i & 1) ? "REINICIA Y MANTEN R1 PARA PROBAR OTRO" : audio_msg);
             for (int k = 0; k < 28; k++) gsKit_vsync_wait();
         }
     }
