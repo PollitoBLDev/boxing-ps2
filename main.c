@@ -28,6 +28,16 @@ extern unsigned int size_audsrv_irx;
 // Musica embebida (se genera en el Makefile con objcopy)
 extern const unsigned char _binary_music_raw_start[];
 extern const unsigned char _binary_music_raw_end[];
+__asm__(
+    ".section .data\n"
+    ".balign 16\n"
+    ".global _binary_music_raw_start\n"
+    "_binary_music_raw_start:\n"
+    ".incbin \"music.raw\"\n"
+    ".global _binary_music_raw_end\n"
+    "_binary_music_raw_end:\n"
+    ".balign 16\n"
+    ".previous\n");
 
 typedef struct { float x, y, z; } V3;
 
