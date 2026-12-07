@@ -1,8 +1,1 @@
-.section .data
-    .balign 16
-    .global _binary_music_raw_start
-    .global _binary_music_raw_end
-_binary_music_raw_start:
-    .incbin "music.raw"
-_binary_music_raw_end:
-    .balign 16
+
