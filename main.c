@@ -34,6 +34,8 @@ static int useFreesd = 0;
 // Musica embebida (se genera en el Makefile con objcopy)
 extern const unsigned char _binary_music_raw_start[];
 extern const unsigned char _binary_music_raw_end[];
+extern const unsigned char _binary_menu_raw_start[];
+extern const unsigned char _binary_menu_raw_end[];
 __asm__(
     ".section .data\n"
     ".balign 16\n"
@@ -42,6 +44,16 @@ __asm__(
     ".incbin \"music.raw\"\n"
     ".global _binary_music_raw_end\n"
     "_binary_music_raw_end:\n"
+    ".balign 16\n"
+    ".previous\n");
+__asm__(
+    ".section .data\n"
+    ".balign 16\n"
+    ".global _binary_menu_raw_start\n"
+    "_binary_menu_raw_start:\n"
+    ".incbin \"menu.raw\"\n"
+    ".global _binary_menu_raw_end\n"
+    "_binary_menu_raw_end:\n"
     ".balign 16\n"
     ".previous\n");
 
@@ -398,19 +410,39 @@ static void sfx_play(int id) {
     voices[slot].vol = (id == SFX_SWING || id == SFX_DODGE) ? 150 : 256;
 }
 
-static void music_init(void) {
-    int bytes = (int)(_binary_music_raw_end - _binary_music_raw_start);
+// pista 0 = musica del menu y lobby, pista 1 = musica de pelea
+typedef struct { const short *d; int len; } Track;
+static Track tracks[2];
+static int curTrack = -1;
+
+static void load_track(Track *t, const unsigned char *start, const unsigned char *end) {
+    t->d = NULL;
+    t->len = 0;
+    int bytes = (int)(end - start);
     if (bytes < 4) return;
     int n = bytes / 2;
-    if ((((uintptr_t)_binary_music_raw_start) & 1) == 0) {
-        musicData = (const short *)_binary_music_raw_start;
+    if ((((uintptr_t)start) & 1) == 0) {
+        t->d = (const short *)start;
     } else {
         short *copy = (short *)malloc(n * sizeof(short));
         if (!copy) return;
-        memcpy(copy, _binary_music_raw_start, n * sizeof(short));
-        musicData = copy;
+        memcpy(copy, start, n * sizeof(short));
+        t->d = copy;
     }
-    musicLen = n;
+    t->len = n;
+}
+
+static void music_init(void) {
+    load_track(&tracks[0], _binary_menu_raw_start, _binary_menu_raw_end);
+    load_track(&tracks[1], _binary_music_raw_start, _binary_music_raw_end);
+    curTrack = -1;
+}
+
+static void music_select(int t) {
+    if (t == curTrack || t < 0 || t > 1) return;
+    curTrack = t;
+    musicData = tracks[t].d;
+    musicLen = tracks[t].len;
     musicPos = 0;
 }
 
@@ -2622,8 +2654,8 @@ static void render_title(float t) {
             draw_text(270 - text_w(items[i], sc), y, sc, items[i], C(255, 255, 255));
         }
     }
-    draw_text(380, 50, 6, "BOXING", C(255, 255, 255));
-    draw_text(380, 100, 6, "PS2", C(255, 60, 60));
+    draw_text(370, 50, 6, "BOXING", C(255, 255, 255));
+    draw_text(370, 100, 6, "LEAGUE", C(255, 60, 60));
     rect(0, H - 46, W, 46, C(255, 140, 30));
     char buf[64];
     snprintf(buf, sizeof(buf), "X: ELEGIR   START: JUGADOR 2 (%s)", twoPlayer ? "SI" : "NO");
@@ -2733,7 +2765,7 @@ int main(void) {
     gsKit_mode_switch(gs, GS_ONESHOT);
 
     srand(1234);
-    show_status("BOXING PS2", "INICIANDO...");
+    show_status("BOXING LEAGUE", "INICIANDO...");
     pad_setup();
     mc_setup();
 
@@ -2745,7 +2777,7 @@ int main(void) {
         pad_read(0, &pp);
         if (pp.btn & PAD_R1) { useFreesd = 1; skipAudio = 0; }
         if (pp.btn & PAD_L2) { useFreesd = 0; skipAudio = 0; }
-        if (i % 20 == 0) show_status("BOXING PS2", "AUDIO DE PRUEBA: L2 O R1");
+        if (i % 20 == 0) show_status("BOXING LEAGUE", "AUDIO DE PRUEBA: L2 O R1");
         else gsKit_sync_flip(gs);
     }
     if (!skipAudio) {
@@ -2866,6 +2898,7 @@ int main(void) {
         default:
             break;
         }
+        music_select(mode == M_FIGHT ? 1 : 0);
         audio_update();
 
         gsKit_clear(gs, clear_color());
