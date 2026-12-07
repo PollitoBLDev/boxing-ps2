@@ -8,6 +8,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <kernel.h>
 #include <sifrpc.h>
 #include <loadfile.h>
@@ -60,9 +61,16 @@ static V3 norm(V3 a) {
 static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 
 // ================================================================ render 3D
+// Capas de dibujo: mayor numero = se dibuja antes. Dentro de una capa se ordena por profundidad.
+enum {
+    LY_OBJ = 0, LY_DECOR = 1, LY_FURN = 2,
+    LY_WDEC2 = 10, LY_WDEC = 11, LY_BAND = 12, LY_WALL = 13, LY_SKY = 14,
+    LY_CHEV = 15, LY_FLOOR3 = 16, LY_FLOOR2 = 17, LY_PAD = 18, LY_STRIPE = 19, LY_FLOOR = 20
+};
+
 typedef struct {
-    int n, type;           // type 0 = poligono, 1 = linea
-    float x[8], y[8];
+    int n, type, layer;     // type 0 = poligono, 1 = linea
+    float x[16], y[16];
     float depth;
     u64 col;
 } Item;
@@ -70,9 +78,19 @@ typedef struct {
 static GSGLOBAL *gs;
 static Item items[MAX_ITEMS];
 static int nitems;
+static int boxLayer = 0;
 
 static V3 camPos, camF, camR, camU;
 static float focal, scrCX, scrCY;
+// rectangulo de recorte en pantalla (vista actual + margen)
+static float vpX0 = -256, vpY0 = -256, vpX1 = 900, vpY1 = 700;
+
+static void set_viewport(int vx, int vy, int vw, int vh) {
+    vpX0 = (float)vx - 200.0f;
+    vpY0 = (float)vy - 200.0f;
+    vpX1 = (float)(vx + vw) + 200.0f;
+    vpY1 = (float)(vy + vh) + 200.0f;
+}
 
 static void cam_setup(V3 pos, V3 target) {
     camPos = pos;
@@ -107,7 +125,7 @@ static int clip_near(const V3 *p, int n, float *ox, float *oy, float *oz) {
     for (int i = 0; i < n; i++) {
         int j = (i + 1) % n;
         int ain = cz[i] >= NEAR_Z, bin = cz[j] >= NEAR_Z;
-        if (ain) { ox[m] = cx[i]; oy[m] = cy[i]; oz[m] = cz[i]; m++; }
+        if (ain && m < 8) { ox[m] = cx[i]; oy[m] = cy[i]; oz[m] = cz[i]; m++; }
         if (ain != bin && m < 8) {
             float t = (NEAR_Z - cz[i]) / (cz[j] - cz[i]);
             ox[m] = cx[i] + (cx[j] - cx[i]) * t;
@@ -119,29 +137,79 @@ static int clip_near(const V3 *p, int n, float *ox, float *oy, float *oz) {
     return m;
 }
 
-// background: 0 = objeto normal, 1 = pared/rayas, 2 = suelo (se dibujan antes)
-static void push_poly(const V3 *p, int n, float r, float g, float b, float shade, int background) {
+// Recorta un poligono 2D contra un semiplano (eje 0 = x, 1 = y)
+static int clip_plane(const float *ix, const float *iy, int n, float *ox, float *oy,
+                      int axis, float limit, int keepGreater) {
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float ca = axis ? iy[i] : ix[i];
+        float cb = axis ? iy[j] : ix[j];
+        int ain = keepGreater ? (ca >= limit) : (ca <= limit);
+        int bin = keepGreater ? (cb >= limit) : (cb <= limit);
+        if (ain && m < 15) { ox[m] = ix[i]; oy[m] = iy[i]; m++; }
+        if (ain != bin && m < 15) {
+            float t = (limit - ca) / (cb - ca);
+            ox[m] = ix[i] + (ix[j] - ix[i]) * t;
+            oy[m] = iy[i] + (iy[j] - iy[i]) * t;
+            m++;
+        }
+    }
+    return m;
+}
+
+static void push_poly(const V3 *p, int n, float r, float g, float b, float shade, int layer) {
     if (nitems >= MAX_ITEMS) return;
     float ox[8], oy[8], oz[8];
     int m = clip_near(p, n, ox, oy, oz);
     if (m < 3) return;
-    Item *it = &items[nitems];
+    float ax[16], ay[16], bx[16], by[16];
     float zs = 0;
+    int m0 = m;
     for (int k = 0; k < m; k++) {
-        it->x[k] = clampf(scrCX + ox[k] / oz[k] * focal, -1200.0f, 1800.0f);
-        it->y[k] = clampf(scrCY - oy[k] / oz[k] * focal, -1200.0f, 1600.0f);
+        ax[k] = scrCX + ox[k] / oz[k] * focal;
+        ay[k] = scrCY - oy[k] / oz[k] * focal;
         zs += oz[k];
     }
+    // recorte en pantalla (conserva la forma exacta en vez de aplastar coordenadas)
+    m = clip_plane(ax, ay, m, bx, by, 0, vpX0, 1); if (m < 3) return;
+    m = clip_plane(bx, by, m, ax, ay, 0, vpX1, 0); if (m < 3) return;
+    m = clip_plane(ax, ay, m, bx, by, 1, vpY0, 1); if (m < 3) return;
+    m = clip_plane(bx, by, m, ax, ay, 1, vpY1, 0); if (m < 3) return;
+    Item *it = &items[nitems];
+    for (int k = 0; k < m; k++) { it->x[k] = ax[k]; it->y[k] = ay[k]; }
     it->n = m;
     it->type = 0;
-    it->depth = zs / m + background * 100000.0f;
+    it->layer = layer;
+    it->depth = zs / (float)m0;
     it->col = mkcol(r, g, b, shade);
     nitems++;
 }
 
-static void push_quad(V3 a, V3 b, V3 c, V3 d, float r, float g, float bl, float shade, int background) {
+static void push_quad(V3 a, V3 b, V3 c, V3 d, float r, float g, float bl, float shade, int layer) {
     V3 p[4] = {a, b, c, d};
-    push_poly(p, 4, r, g, bl, shade, background);
+    push_poly(p, 4, r, g, bl, shade, layer);
+}
+
+// Recorte de linea contra el rectangulo de pantalla (Liang-Barsky)
+static int clip_line2d(float *x0, float *y0, float *x1, float *y1) {
+    float dx = *x1 - *x0, dy = *y1 - *y0;
+    float p[4] = {-dx, dx, -dy, dy};
+    float q[4] = {*x0 - vpX0, vpX1 - *x0, *y0 - vpY0, vpY1 - *y0};
+    float t0 = 0.0f, t1 = 1.0f;
+    for (int i = 0; i < 4; i++) {
+        if (fabsf(p[i]) < 1e-9f) {
+            if (q[i] < 0) return 0;
+        } else {
+            float t = q[i] / p[i];
+            if (p[i] < 0) { if (t > t1) return 0; if (t > t0) t0 = t; }
+            else { if (t < t0) return 0; if (t < t1) t1 = t; }
+        }
+    }
+    float nx0 = *x0 + t0 * dx, ny0 = *y0 + t0 * dy;
+    float nx1 = *x0 + t1 * dx, ny1 = *y0 + t1 * dy;
+    *x0 = nx0; *y0 = ny0; *x1 = nx1; *y1 = ny1;
+    return 1;
 }
 
 static void push_line(V3 a, V3 b, float r, float g, float bl) {
@@ -162,19 +230,20 @@ static void push_line(V3 a, V3 b, float r, float g, float bl) {
             cz[i] = NEAR_Z;
         }
     }
+    float x0 = scrCX + cx[0] / cz[0] * focal, y0 = scrCY - cy[0] / cz[0] * focal;
+    float x1 = scrCX + cx[1] / cz[1] * focal, y1 = scrCY - cy[1] / cz[1] * focal;
+    if (!clip_line2d(&x0, &y0, &x1, &y1)) return;
     Item *it = &items[nitems];
-    for (int i = 0; i < 2; i++) {
-        it->x[i] = clampf(scrCX + cx[i] / cz[i] * focal, -1200.0f, 1800.0f);
-        it->y[i] = clampf(scrCY - cy[i] / cz[i] * focal, -1200.0f, 1600.0f);
-    }
+    it->x[0] = x0; it->y[0] = y0; it->x[1] = x1; it->y[1] = y1;
     it->n = 2;
     it->type = 1;
+    it->layer = boxLayer;
     it->depth = (cz[0] + cz[1]) * 0.5f;
     it->col = mkcol(r, g, bl, 1.0f);
     nitems++;
 }
 
-// Caja con rotacion en Y (yaw). Solo se dibujan caras visibles.
+// Caja con rotacion en Y (yaw). Solo se dibujan caras visibles. Usa boxLayer.
 static void add_box(float cx, float cy, float cz, float hx, float hy, float hz,
                     float yaw, float r, float g, float b) {
     float c = cosf(yaw), s = sinf(yaw);
@@ -198,25 +267,26 @@ static void add_box(float cx, float cy, float cz, float hx, float hy, float hz,
                     (p[F[f][0]].z + p[F[f][2]].z) * 0.5f);
         if (dot(N[f], sub(camPos, ctr)) <= 0) continue;
         float sh = 0.45f + 0.55f * fmaxf(0.0f, dot(N[f], L));
-        push_quad(p[F[f][0]], p[F[f][1]], p[F[f][2]], p[F[f][3]], r, g, b, sh, 0);
+        push_quad(p[F[f][0]], p[F[f][1]], p[F[f][2]], p[F[f][3]], r, g, b, sh, boxLayer);
     }
 }
 
 // Cuadrilatero horizontal (suelo) en y
 static void floor_quad(float x0, float z0, float x1, float z1, float y,
-                       float r, float g, float b, float shade, int bg) {
-    push_quad(v3(x0, y, z0), v3(x1, y, z0), v3(x1, y, z1), v3(x0, y, z1), r, g, b, shade, bg);
+                       float r, float g, float b, float shade, int layer) {
+    push_quad(v3(x0, y, z0), v3(x1, y, z0), v3(x1, y, z1), v3(x0, y, z1), r, g, b, shade, layer);
 }
 
 // Pared vertical vista desde dentro (sin descartar cara)
 static void wall_quad(float x0, float z0, float x1, float z1, float y0, float y1,
-                      float r, float g, float b) {
-    push_quad(v3(x0, y0, z0), v3(x1, y0, z1), v3(x1, y1, z1), v3(x0, y1, z0), r, g, b, 1.0f, 1);
+                      float r, float g, float b, int layer) {
+    push_quad(v3(x0, y0, z0), v3(x1, y0, z1), v3(x1, y1, z1), v3(x0, y1, z0), r, g, b, 1.0f, layer);
 }
 
 static int cmp_depth(const void *a, const void *b) {
-    float da = ((const Item *)a)->depth, db = ((const Item *)b)->depth;
-    return (da < db) - (da > db);
+    const Item *ia = (const Item *)a, *ib = (const Item *)b;
+    if (ia->layer != ib->layer) return ib->layer - ia->layer;
+    return (ia->depth < ib->depth) - (ia->depth > ib->depth);
 }
 
 static void flush_items(void) {
@@ -589,15 +659,21 @@ static const char *LAYER_NAME[4] = {"", "L1", "L2", "R2"};
 #define COST_GUARD_PER_SEC 10.0f
 
 // ---- guantes y animaciones
-typedef struct { const char *name; int price, r, g, b; float bonus; } GloveDef;
-#define N_GLOVES 6
+typedef struct { const char *name; int price, r, g, b; float dmg, spd; int req; } GloveDef;
+#define N_GLOVES 12
 static const GloveDef GL[N_GLOVES] = {
-    {"CLASICOS",    0, 200,  20,  20, 0.00f},
-    {"AZULES",    500,  40,  90, 230, 0.00f},
-    {"VERDES",    800,  40, 190,  70, 0.02f},
-    {"DORADOS",  1500, 240, 190,  40, 0.05f},
-    {"PLASMA",   2500, 170,  60, 240, 0.08f},
-    {"NEON",     4000,  40, 240, 230, 0.12f}};
+    {"CLASICOS",     0, 200,  20,  20, 0.00f, 0.00f,  1},
+    {"AZULES",     500,  40,  90, 230, 0.00f, 0.02f,  1},
+    {"VERDES",     800,  40, 190,  70, 0.03f, 0.02f,  1},
+    {"DORADOS",   1500, 240, 190,  40, 0.06f, 0.03f,  1},
+    {"PLASMA",    2500, 170,  60, 240, 0.09f, 0.04f,  1},
+    {"NEON",      3500,  40, 240, 230, 0.12f, 0.06f, 10},
+    {"ONIX",      4500,  50,  50,  60, 0.16f, 0.09f, 20},
+    {"CIBER",     6000, 230,  60, 200, 0.19f, 0.12f, 20},
+    {"MAGMA",     8000, 255, 110,  20, 0.25f, 0.16f, 40},
+    {"DRAGON",   11000, 220,  30,  30, 0.30f, 0.20f, 40},
+    {"REAL",     15000, 245, 200,  60, 0.38f, 0.26f, 60},
+    {"TITAN",    22000, 250, 250, 255, 0.48f, 0.32f, 60}};
 
 #define N_ANIMS 5
 static const char *ANIM_NAME[N_ANIMS] = {"NINGUNA", "BRAZOS ARRIBA", "BAILE", "GIRO", "SALTO"};
@@ -622,16 +698,23 @@ typedef struct {
     unsigned gloveOwn, animOwn;
     int gloveEq, animEq;
     int bonusClaimed;
+    int won, lost, body;        // body: 0 hombre, 1 mujer
+    int stat[4];                // fuerza, velocidad, destreza, resistencia
+    int statXp[4];
 } Profile;
 static Profile PF[2];
 
 static int xp_needed(int level) { return 60 + 10 * level; }
+static int stat_need(int lvl) { return 40 + lvl * 8; }
+static const char *STAT_NAME[4] = {"FUERZA", "VELOCIDAD", "DESTREZA", "RESISTENCIA"};
+static const char *BODY_NAME[2] = {"HOMBRE", "MUJER"};
 
 static void profile_init(Profile *p) {
     memset(p, 0, sizeof(*p));
     p->level = 1;
     p->gloveOwn = 1;
     p->animOwn = 1;
+    for (int k = 0; k < 4; k++) p->stat[k] = 1;
 }
 
 // primer nivel en que se desbloquea una habilidad: texto "NUEVA: ..." al subir
@@ -659,14 +742,16 @@ typedef struct {
     int wins;
     int celeb;
     float celebT;
+    float walk, moveAmt;   // animacion de pies/brazos al caminar
 } Fighter;
 
 typedef struct {
     int level;
     float dmgMul, hpMax;
     int gr, gg, gb;
-    int anim, cpu;
+    int anim, cpu, body;
     float aiDelay, aiGuard, aiDodge;
+    float atkSpd, moveMul, enRegen;
 } FCfg;
 
 typedef struct {
@@ -676,35 +761,68 @@ typedef struct {
 } Input;
 
 enum { M_TITLE, M_CLASSES, M_TUTORIAL, M_LOBBY, M_FIGHT };
+enum { ST_COUNT, ST_FIGHT, ST_RNDEND, ST_MATCHEND };
 static int mode, curClass;
 
-static Fighter F[2];
-static FCfg CFG[2];
-static float dealtTotal[2];
+#define MAXF 4
+static Fighter F[MAXF];
+static FCfg CFG[MAXF];
+static float dealtTotal[MAXF];
+static int nF = 2;            // luchadores en la pelea (2 = 1v1, 4 = 2v2)
+static int teamOf[MAXF] = {0, 1, 0, 1};
+static int tgt[MAXF];         // a quien ataca cada luchador (el enemigo mas cercano)
+static int teamWins[2];
+static int practice = 0;      // modo entrenamiento
+static int dummyAttacks = 0;
+static int practiceFrom = 0;
+static float lastDmg = 0, lastDmgT = 0;
 
 // ================================================================ boxeadores
+// Dos tipos de cuerpo (hombre / mujer) segun las imagenes de referencia
+typedef struct {
+    float torsoX, torsoY, torsoZ;   // medidas del torso
+    float armSide, armHalf;         // posicion lateral y grosor de los brazos
+    float legX, legH;               // ancho y alto de las piernas
+    float head;
+} BodyDef;
+static const BodyDef BD[2] = {
+    {0.40f, 0.42f, 0.23f, 0.58f, 0.14f, 0.15f, 0.42f, 0.23f},   // HOMBRE: ancho y robusto
+    {0.30f, 0.40f, 0.19f, 0.46f, 0.10f, 0.12f, 0.45f, 0.21f}};  // MUJER: delgada, piernas largas
+
 static void local_xz(float bx, float bz, float yaw, float lx, float lz, float *wx, float *wz) {
     float c = cosf(yaw), s = sinf(yaw);
     *wx = bx + lx * c + lz * s;
     *wz = bz - lx * s + lz * c;
 }
 
-static void draw_arm(float bx, float bz, float yaw, int right, float ext, float ay, float yoff,
-                     float sr, float sg, float sb, int gr, int gg, int gb) {
-    float side = right ? 0.5f : -0.5f;
+static void draw_arm(const BodyDef *bd, float bx, float bz, float yaw, int right, float ext,
+                     float ay, float yoff, float sr, float sg, float sb, int gr, int gg, int gb) {
+    float side = right ? bd->armSide : -bd->armSide;
     float half = 0.225f + 0.45f * ext;
     float wx, wz;
     local_xz(bx, bz, yaw, side, half, &wx, &wz);
-    add_box(wx, ay + yoff, wz, 0.12f, 0.12f, half, yaw, sr, sg, sb);
+    add_box(wx, ay + yoff, wz, bd->armHalf, bd->armHalf, half, yaw, sr, sg, sb);
     local_xz(bx, bz, yaw, side, 0.45f + 0.9f * ext + 0.1f, &wx, &wz);
-    add_box(wx, ay + yoff, wz, 0.2f, 0.2f, 0.2f, yaw, (float)gr, (float)gg, (float)gb);
+    add_box(wx, ay + yoff, wz, bd->armHalf + 0.07f, bd->armHalf + 0.07f, 0.2f, yaw,
+            (float)gr, (float)gg, (float)gb);
 }
 
 static void draw_boxer(int idx, float tr, float tg, float tb) {
     const Fighter *b = &F[idx];
     const FCfg *c = &CFG[idx];
+    const BodyDef *bd = &BD[c->body & 1];
     float skr = 235, skg = 205, skb = 175;
     if (b->flash > 0.0f) { tr = tg = tb = 255; skr = skg = skb = 255; }
+
+    // derrotado: tendido en el suelo
+    if (b->hp <= 0.0f && !practice) {
+        add_box(b->x, 0.22f, b->z, bd->torsoX, 0.22f, 0.95f, b->yaw, tr, tg, tb);
+        float hx, hz;
+        local_xz(b->x, b->z, b->yaw, 0.0f, 1.2f, &hx, &hz);
+        add_box(hx, 0.25f, hz, bd->head, 0.22f, bd->head, b->yaw, skr, skg, skb);
+        return;
+    }
+
     float yaw = b->yaw;
     float yoff = b->bob;
     float ext = 0.0f, prog = 0.0f;
@@ -722,46 +840,74 @@ static void draw_boxer(int idx, float tr, float tg, float tb) {
     if (celeb && c->anim == 4) yoff += fabsf(sinf(ct * 6.0f)) * 0.7f;
     if (celeb && c->anim == 2) yaw += sinf(ct * 5.0f) * 0.5f;
     if (style == 3) yaw += 2.0f * PI * prog;
+    float jump = yoff - b->bob;
 
+    float legsTop = 0.1f + 2.0f * bd->legH;
+    float torsoC = legsTop - 0.05f + bd->torsoY;
+    float headC = torsoC + bd->torsoY + bd->head - 0.02f;
+    float ayBase = torsoC + 0.1f;
     int gr = c->gr, gg = c->gg, gb = c->gb;
-    // piernas, torso, cabeza
-    add_box(b->x, 0.45f + (yoff - b->bob), b->z, 0.3f, 0.45f, 0.2f, yaw, 40, 40, 60);
-    add_box(b->x, 1.25f + yoff, b->z, 0.38f, 0.4f, 0.22f, yaw, tr, tg, tb);
-    add_box(b->x, 1.95f + yoff, b->z, 0.22f, 0.22f, 0.22f, yaw, skr, skg, skb);
+
+    // piernas y pies que caminan
+    float amt = b->moveAmt;
+    for (int s = -1; s <= 1; s += 2) {
+        float ph = b->walk + (s > 0 ? 0.0f : PI);
+        float sw = sinf(ph) * amt * 0.30f;
+        float lift = fmaxf(0.0f, cosf(ph)) * amt * 0.14f;
+        float wx, wz;
+        local_xz(b->x, b->z, yaw, s * bd->legX * 1.15f, sw, &wx, &wz);
+        add_box(wx, bd->legH + 0.1f + lift + jump, wz, bd->legX * 0.9f, bd->legH, 0.17f, yaw, 40, 40, 62);
+        local_xz(b->x, b->z, yaw, s * bd->legX * 1.15f, sw + 0.09f, &wx, &wz);
+        add_box(wx, 0.07f + lift + jump, wz, bd->legX, 0.07f, 0.25f, yaw, 235, 235, 240);
+    }
+    add_box(b->x, torsoC + yoff, b->z, bd->torsoX, bd->torsoY, bd->torsoZ, yaw, tr, tg, tb);
+    add_box(b->x, headC + yoff, b->z, bd->head, bd->head, bd->head, yaw, skr, skg, skb);
+    {   // cara sencilla
+        float ex, ez;
+        local_xz(b->x, b->z, yaw, -bd->head * 0.4f, bd->head + 0.01f, &ex, &ez);
+        add_box(ex, headC + yoff + 0.03f, ez, 0.03f, 0.04f, 0.01f, yaw, 20, 20, 24);
+        local_xz(b->x, b->z, yaw, bd->head * 0.4f, bd->head + 0.01f, &ex, &ez);
+        add_box(ex, headC + yoff + 0.03f, ez, 0.03f, 0.04f, 0.01f, yaw, 20, 20, 24);
+    }
 
     if (celeb && c->anim == 1) {
-        draw_arm(b->x, b->z, yaw, 1, 0.05f, 2.3f, yoff, skr, skg, skb, gr, gg, gb);
-        draw_arm(b->x, b->z, yaw, 0, 0.05f, 2.3f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.05f, torsoC + 1.05f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.05f, torsoC + 1.05f, yoff, skr, skg, skb, gr, gg, gb);
     } else if (celeb && c->anim == 2) {
-        draw_arm(b->x, b->z, yaw, 1, 0.2f, 1.6f + 0.5f * sinf(ct * 10.0f), yoff, skr, skg, skb, gr, gg, gb);
-        draw_arm(b->x, b->z, yaw, 0, 0.2f, 1.6f - 0.5f * sinf(ct * 10.0f), yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.2f, torsoC + 0.35f + 0.5f * sinf(ct * 10.0f), yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.2f, torsoC + 0.35f - 0.5f * sinf(ct * 10.0f), yoff, skr, skg, skb, gr, gg, gb);
     } else if (celeb) {
-        draw_arm(b->x, b->z, yaw, 1, 0.3f, 1.8f, yoff, skr, skg, skb, gr, gg, gb);
-        draw_arm(b->x, b->z, yaw, 0, 0.3f, 1.8f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.3f, torsoC + 0.55f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.3f, torsoC + 0.55f, yoff, skr, skg, skb, gr, gg, gb);
     } else if (b->guard || style == 4) {
-        draw_arm(b->x, b->z, yaw, 1, 0.15f, 1.8f, yoff, skr, skg, skb, gr, gg, gb);
-        draw_arm(b->x, b->z, yaw, 0, 0.15f, 1.8f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.15f, torsoC + 0.55f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.15f, torsoC + 0.55f, yoff, skr, skg, skb, gr, gg, gb);
     } else if (style == 3) {
-        draw_arm(b->x, b->z, yaw, 1, 0.8f, 1.4f, yoff, skr, skg, skb, gr, gg, gb);
-        draw_arm(b->x, b->z, yaw, 0, 0.8f, 1.4f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.8f, ayBase + 0.05f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.8f, ayBase + 0.05f, yoff, skr, skg, skb, gr, gg, gb);
     } else if (style == 2) {
-        draw_arm(b->x, b->z, yaw, 1, 0.1f, 1.7f, yoff, skr, skg, skb, gr, gg, gb);
-        draw_arm(b->x, b->z, yaw, 0, 0.1f, 1.7f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.1f, torsoC + 0.45f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.1f, torsoC + 0.45f, yoff, skr, skg, skb, gr, gg, gb);
         float wx, wz;
-        float lz = 0.2f + 0.5f * ext + 0.3f * ext;
-        local_xz(b->x, b->z, yaw, b->rightHand ? 0.15f : -0.15f, lz, &wx, &wz);
-        add_box(wx, 0.8f + 0.4f * ext, wz, 0.14f, 0.14f, 0.25f + 0.5f * ext, yaw, 40, 40, 60);
-        local_xz(b->x, b->z, yaw, b->rightHand ? 0.15f : -0.15f, 0.2f + 1.1f * ext + 0.3f, &wx, &wz);
-        add_box(wx, 0.85f + 0.4f * ext, wz, 0.18f, 0.18f, 0.18f, yaw, (float)gr, (float)gg, (float)gb);
+        float side = b->rightHand ? bd->legX * 1.15f : -bd->legX * 1.15f;
+        local_xz(b->x, b->z, yaw, side, 0.2f + 0.8f * ext, &wx, &wz);
+        add_box(wx, 0.8f + 0.4f * ext, wz, bd->legX * 0.9f, 0.14f, 0.25f + 0.5f * ext, yaw, 40, 40, 62);
+        local_xz(b->x, b->z, yaw, side, 0.2f + 1.1f * ext + 0.3f, &wx, &wz);
+        add_box(wx, 0.85f + 0.4f * ext, wz, 0.18f, 0.18f, 0.2f, yaw, 235, 235, 240);
     } else if (style == 1) {
         int rh = b->rightHand;
-        float up = 0.9f + 1.0f * ext;
-        draw_arm(b->x, b->z, yaw, rh, 0.35f * ext, up, yoff, skr, skg, skb, gr, gg, gb);
-        draw_arm(b->x, b->z, yaw, !rh, 0.0f, 1.5f, yoff, skr, skg, skb, gr, gg, gb);
+        float up = ayBase - 0.4f + 1.0f * ext;
+        draw_arm(bd, b->x, b->z, yaw, rh, 0.35f * ext, up, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, !rh, 0.0f, ayBase + 0.1f, yoff, skr, skg, skb, gr, gg, gb);
     } else {
         int rh = b->rightHand;
-        draw_arm(b->x, b->z, yaw, 1, rh ? ext : 0.0f, 1.35f, yoff, skr, skg, skb, gr, gg, gb);
-        draw_arm(b->x, b->z, yaw, 0, rh ? 0.0f : ext, 1.35f, yoff, skr, skg, skb, gr, gg, gb);
+        float swR = 0.12f, swL = 0.12f;
+        if (b->atk < 0) {
+            swR = clampf(0.12f + 0.25f * amt * sinf(b->walk), 0.0f, 0.5f);
+            swL = clampf(0.12f - 0.25f * amt * sinf(b->walk), 0.0f, 0.5f);
+        }
+        draw_arm(bd, b->x, b->z, yaw, 1, (b->atk >= 0 && rh) ? ext : swR, ayBase, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, (b->atk >= 0 && !rh) ? ext : swL, ayBase, yoff, skr, skg, skb, gr, gg, gb);
     }
 }
 
@@ -806,9 +952,10 @@ static void draw_ring(int cls) {
             int alt = (i + j) & 1;
             const int *c = alt ? T->ringA : T->ringB;
             push_quad(v3(i, 0, j), v3(i + 1, 0, j), v3(i + 1, 0, j + 1), v3(i, 0, j + 1),
-                      (float)c[0], (float)c[1], (float)c[2], 1.0f, 2);
+                      (float)c[0], (float)c[1], (float)c[2], 1.0f, LY_FLOOR);
         }
     }
+    boxLayer = LY_OBJ;
     float px[4] = {-RING_HALF, RING_HALF, RING_HALF, -RING_HALF};
     float pz[4] = {-RING_HALF, -RING_HALF, RING_HALF, RING_HALF};
     for (int i = 0; i < 4; i++)
@@ -825,22 +972,24 @@ static void draw_ring(int cls) {
 
 // ================================================================ lobby (mapa de clase)
 typedef struct { float x, z, r; int kind; const char *label; } Zone;
-enum { Z_GLOVES, Z_ANIMS, Z_BANK, Z_FIGHT, Z_COUNT };
+enum { Z_GLOVES, Z_ANIMS, Z_BANK, Z_TRAIN, Z_FIGHT, Z_2V2, Z_COUNT };
 static const Zone ZN[Z_COUNT] = {
     {-12.0f,   6.0f, 3.4f, Z_GLOVES, "TIENDA DE GUANTES"},
     { 12.0f,   6.0f, 3.4f, Z_ANIMS,  "ANIMACIONES"},
     {-12.0f,  -9.0f, 3.4f, Z_BANK,   "BANCO"},
-    {  0.0f,  15.5f, 3.6f, Z_FIGHT,  "PELEA"}};
+    { 12.0f,  -9.0f, 3.4f, Z_TRAIN,  "ENTRENAMIENTO"},
+    { -5.5f,  15.5f, 3.2f, Z_FIGHT,  "1V1"},
+    {  5.5f,  15.5f, 3.2f, Z_2V2,    "2V2"}};
 
 static void stripe(float x0, float z0, float x1, float z1, float r, float g, float b, float sh) {
-    floor_quad(x0, z0, x1, z1, 0.02f, r, g, b, sh, 1);
+    floor_quad(x0, z0, x1, z1, 0.02f, r, g, b, sh, LY_STRIPE);
 }
 
 static void chevron(float cx, float z, float r, float g, float b) {
     push_quad(v3(cx - 1.2f, 0.03f, z - 0.8f), v3(cx, 0.03f, z + 0.2f),
-              v3(cx, 0.03f, z - 0.4f), v3(cx - 1.2f, 0.03f, z - 1.4f), r, g, b, 1.0f, 1);
+              v3(cx, 0.03f, z - 0.4f), v3(cx - 1.2f, 0.03f, z - 1.4f), r, g, b, 1.0f, LY_CHEV);
     push_quad(v3(cx, 0.03f, z + 0.2f), v3(cx + 1.2f, 0.03f, z - 0.8f),
-              v3(cx + 1.2f, 0.03f, z - 1.4f), v3(cx, 0.03f, z - 0.4f), r, g, b, 1.0f, 1);
+              v3(cx + 1.2f, 0.03f, z - 1.4f), v3(cx, 0.03f, z - 0.4f), r, g, b, 1.0f, LY_CHEV);
 }
 
 static void draw_lobby(int cls) {
@@ -848,13 +997,14 @@ static void draw_lobby(int cls) {
     float cr = (float)T->acc[0], cg = (float)T->acc[1], cb = (float)T->acc[2];
     float pr = (float)T->panel[0], pg = (float)T->panel[1], pb = (float)T->panel[2];
     float lr = (float)T->pillar[0], lg = (float)T->pillar[1], lb = (float)T->pillar[2];
+    boxLayer = LY_OBJ;
 
     // suelo en baldosas grandes
     for (int i = -4; i < 4; i++) {
         for (int j = -4; j < 4; j++) {
             const int *c = ((i + j) & 1) ? T->fa : T->fb;
             floor_quad(i * 5.0f, j * 5.0f, i * 5.0f + 5.0f, j * 5.0f + 5.0f, 0.0f,
-                       (float)c[0], (float)c[1], (float)c[2], 1.0f, 2);
+                       (float)c[0], (float)c[1], (float)c[2], 1.0f, LY_FLOOR);
         }
     }
     // caminos de color
@@ -862,81 +1012,92 @@ static void draw_lobby(int cls) {
     stripe(-12.0f, 5.5f, -1.3f, 6.5f, cr, cg, cb, 0.9f);
     stripe(1.3f, 5.5f, 12.0f, 6.5f, cr, cg, cb, 0.9f);
     stripe(-12.0f, -9.5f, -1.3f, -8.5f, cr, cg, cb, 0.9f);
+    stripe(1.3f, -9.5f, 12.0f, -8.5f, cr, cg, cb, 0.9f);
     // plataformas de cada zona
     for (int i = 0; i < Z_COUNT; i++) {
         float r = ZN[i].r - 0.6f;
         floor_quad(ZN[i].x - r, ZN[i].z - r, ZN[i].x + r, ZN[i].z + r, 0.03f,
-                   cr * 0.55f, cg * 0.55f, cb * 0.55f, 1.0f, 1);
+                   cr * 0.55f, cg * 0.55f, cb * 0.55f, 1.0f, LY_PAD);
+    }
+
+    // suelo especial segun el estilo
+    if (T->style == 2) {
+        floor_quad(-6.0f, -6.0f, 6.0f, 6.0f, 0.04f, 30, 30, 34, 1.0f, LY_FLOOR2);
+        for (int i = -2; i <= 2; i++)
+            floor_quad(i * 2.4f - 0.2f, -6.0f, i * 2.4f + 0.2f, 6.0f, 0.05f, 255, 120, 20, 1.0f, LY_FLOOR3);
+    } else if (T->style == 3) {
+        floor_quad(-3.5f, -19.0f, 3.5f, 17.0f, 0.025f, 150, 30, 40, 1.0f, LY_FLOOR2);
+        floor_quad(-3.9f, -19.0f, -3.5f, 17.0f, 0.03f, 245, 200, 60, 1.0f, LY_FLOOR3);
+        floor_quad(3.5f, -19.0f, 3.9f, 17.0f, 0.03f, 245, 200, 60, 1.0f, LY_FLOOR3);
     }
     // flechas hacia la pelea
     for (int k = 0; k < 5; k++) chevron(0.0f, -12.0f + k * 5.0f, 255, 255, 255);
 
-    // paredes (altura segun el tema)
+    // paredes (altura segun el tema); cada capa tiene su propio orden fijo
     float H = T->wallH;
     float w1 = (float)T->wall[0], w2 = (float)T->wall[1], w3 = (float)T->wall[2];
     float x1 = (float)T->wall2[0], x2 = (float)T->wall2[1], x3 = (float)T->wall2[2];
-    wall_quad(-20, 20, 20, 20, 0, H, w1, w2, w3);
-    wall_quad(-20, -20, 20, -20, 0, H, w1, w2, w3);
-    wall_quad(-20, -20, -20, 20, 0, H, x1, x2, x3);
-    wall_quad(20, -20, 20, 20, 0, H, x1, x2, x3);
-    // banda de acento
-    float b0 = H > 3.0f ? 0.3f : 0.9f, b1 = H > 3.0f ? 1.3f : 1.3f;
-    wall_quad(-20, 20, 20, 20, b0, b1, cr, cg, cb);
-    wall_quad(-20, -20, 20, -20, b0, b1, cr, cg, cb);
-    wall_quad(-20, -20, -20, 20, b0, b1, cr, cg, cb);
-    wall_quad(20, -20, 20, 20, b0, b1, cr, cg, cb);
-    // paneles
+    wall_quad(-20, 20, 20, 20, 0, H, w1, w2, w3, LY_WALL);
+    wall_quad(-20, -20, 20, -20, 0, H, w1, w2, w3, LY_WALL);
+    wall_quad(-20, -20, -20, 20, 0, H, x1, x2, x3, LY_WALL);
+    wall_quad(20, -20, 20, 20, 0, H, x1, x2, x3, LY_WALL);
+    float b0 = H > 3.0f ? 0.3f : 0.9f;
+    wall_quad(-20, 20, 20, 20, b0, 1.3f, cr, cg, cb, LY_BAND);
+    wall_quad(-20, -20, 20, -20, b0, 1.3f, cr, cg, cb, LY_BAND);
+    wall_quad(-20, -20, -20, 20, b0, 1.3f, cr, cg, cb, LY_BAND);
+    wall_quad(20, -20, 20, 20, b0, 1.3f, cr, cg, cb, LY_BAND);
     if (H > 3.0f) {
-        wall_quad(-18, 20, -10, 20, 2.2f, 5.6f, pr, pg, pb);
-        wall_quad(10, 20, 18, 20, 2.2f, 5.6f, pr, pg, pb);
-        wall_quad(-19.9f, -17, -19.9f, -8, 3.0f, 5.6f, pr, pg, pb);
-        wall_quad(19.9f, -17, 19.9f, -8, 3.0f, 5.6f, pr, pg, pb);
+        wall_quad(-18, 20, -10, 20, 2.2f, 5.6f, pr, pg, pb, LY_WDEC);
+        wall_quad(10, 20, 18, 20, 2.2f, 5.6f, pr, pg, pb, LY_WDEC);
+        wall_quad(-19.9f, -17, -19.9f, -8, 3.0f, 5.6f, pr, pg, pb, LY_WDEC);
+        wall_quad(19.9f, -17, 19.9f, -8, 3.0f, 5.6f, pr, pg, pb, LY_WDEC);
     }
 
     // ---- extras segun el estilo de la clase
     if (T->style == 1) {
-        // azotea nocturna: edificios con ventanas y carteles neon
         for (int i = 0; i < 14; i++) {
             float ang = i * (2.0f * PI / 14.0f);
             float bx = sinf(ang) * 34.0f, bz = cosf(ang) * 34.0f;
             float bh = 8.0f + (float)((i * 7) % 5) * 3.5f;
+            boxLayer = LY_SKY;
             add_box(bx, bh * 0.5f, bz, 4.0f, bh * 0.5f, 4.0f, ang, 24, 26, 58);
+            boxLayer = LY_WALL;
             for (int w = 0; w < 4; w++) {
                 float wy = 3.0f + w * (bh - 4.0f) / 4.0f;
                 float wx = bx - sinf(ang) * 3.9f, wz = bz - cosf(ang) * 3.9f;
                 add_box(wx, wy, wz, 1.4f, 0.3f, 0.1f, ang, 255, 220, 120);
             }
         }
+        boxLayer = LY_FURN;
         add_box(0.0f, 4.0f, 21.5f, 5.0f, 1.4f, 0.2f, 0.0f, 230, 60, 200);
+        boxLayer = LY_DECOR;
         add_box(0.0f, 4.0f, 21.3f, 4.6f, 1.0f, 0.1f, 0.0f, 20, 20, 40);
+        boxLayer = LY_FURN;
         add_box(-19.0f, 0.8f, -2.0f, 0.4f, 0.8f, 3.0f, 0.0f, 60, 230, 255);
         add_box(19.0f, 0.8f, -2.0f, 0.4f, 0.8f, 3.0f, 0.0f, 230, 60, 200);
+        boxLayer = LY_OBJ;
     } else if (T->style == 2) {
-        // industrial rojo: cadenas colgando y rejillas oscuras
         for (int i = -3; i <= 3; i++) {
+            boxLayer = LY_OBJ;
             push_line(v3(i * 5.0f, 7.0f, 19.0f), v3(i * 5.0f, 3.6f, 19.0f), 190, 190, 200);
             push_line(v3(i * 5.0f + 0.15f, 7.0f, 19.0f), v3(i * 5.0f + 0.15f, 3.7f, 19.0f), 150, 150, 160);
             push_line(v3(-19.0f, 7.0f, i * 5.0f), v3(-19.0f, 3.6f, i * 5.0f), 190, 190, 200);
             push_line(v3(19.0f, 7.0f, i * 5.0f), v3(19.0f, 3.6f, i * 5.0f), 190, 190, 200);
         }
-        wall_quad(-20, 20, 20, 20, 4.2f, 5.4f, 28, 28, 32);
-        wall_quad(-20, -20, 20, -20, 4.2f, 5.4f, 28, 28, 32);
-        wall_quad(-20, -20, -20, 20, 4.2f, 5.4f, 28, 28, 32);
-        wall_quad(20, -20, 20, 20, 4.2f, 5.4f, 28, 28, 32);
-        floor_quad(-6.0f, -6.0f, 6.0f, 6.0f, 0.04f, 30, 30, 34, 1.0f, 1);
-        for (int i = -2; i <= 2; i++) floor_quad(i * 2.4f - 0.2f, -6.0f, i * 2.4f + 0.2f, 6.0f, 0.05f, 255, 120, 20, 1.0f, 1);
+        wall_quad(-20, 20, 20, 20, 4.2f, 5.4f, 28, 28, 32, LY_WDEC);
+        wall_quad(-20, -20, 20, -20, 4.2f, 5.4f, 28, 28, 32, LY_WDEC);
+        wall_quad(-20, -20, -20, 20, 4.2f, 5.4f, 28, 28, 32, LY_WDEC);
+        wall_quad(20, -20, 20, 20, 4.2f, 5.4f, 28, 28, 32, LY_WDEC);
     } else if (T->style == 3) {
-        // palacio: arcos, alfombra y pilares dorados
         for (int i = 0; i < 4; i++) {
             float ax = -15.0f + i * 10.0f;
-            wall_quad(ax - 2.0f, 19.9f, ax + 2.0f, 19.9f, 0.0f, 4.0f, 70, 50, 34);
-            wall_quad(ax - 2.0f, -19.9f, ax + 2.0f, -19.9f, 0.0f, 4.0f, 70, 50, 34);
+            wall_quad(ax - 2.0f, 19.9f, ax + 2.0f, 19.9f, 0.0f, 4.0f, 70, 50, 34, LY_WDEC2);
+            wall_quad(ax - 2.0f, -19.9f, ax + 2.0f, -19.9f, 0.0f, 4.0f, 70, 50, 34, LY_WDEC2);
+            boxLayer = LY_FURN;
             add_box(ax, 4.3f, 19.4f, 2.4f, 0.35f, 0.5f, 0.0f, 215, 175, 60);
             add_box(ax, 4.3f, -19.4f, 2.4f, 0.35f, 0.5f, 0.0f, 215, 175, 60);
         }
-        floor_quad(-3.5f, -19.0f, 3.5f, 17.0f, 0.025f, 150, 30, 40, 1.0f, 1);
-        floor_quad(-3.9f, -19.0f, -3.5f, 17.0f, 0.03f, 245, 200, 60, 1.0f, 1);
-        floor_quad(3.5f, -19.0f, 3.9f, 17.0f, 0.03f, 245, 200, 60, 1.0f, 1);
+        boxLayer = LY_OBJ;
         for (int i = 0; i < 3; i++) {
             float zz = -10.0f + i * 10.0f;
             add_box(-14.0f, 3.0f, zz, 0.6f, 3.0f, 0.6f, 0.0f, 225, 185, 70);
@@ -945,7 +1106,8 @@ static void draw_lobby(int cls) {
     }
 
     // puerta de pelea
-    wall_quad(-3, 19.9f, 3, 19.9f, 0, 4.6f, 28, 28, 40);
+    wall_quad(-3, 19.9f, 3, 19.9f, 0, 4.6f, 28, 28, 40, LY_WDEC);
+    boxLayer = LY_FURN;
     if (H > 3.0f) {
         add_box(-3.4f, 2.4f, 19.5f, 0.4f, 2.4f, 0.5f, 0.0f, cr, cg, cb);
         add_box(3.4f, 2.4f, 19.5f, 0.4f, 2.4f, 0.5f, 0.0f, cr, cg, cb);
@@ -957,50 +1119,72 @@ static void draw_lobby(int cls) {
 
     // tablas de lideres (decoracion)
     if (H > 3.0f) {
+        boxLayer = LY_FURN;
         add_box(-19.5f, 3.2f, 14.0f, 0.3f, 2.6f, 3.2f, 0.0f, 120, 20, 30);
-        add_box(-19.2f, 3.2f, 14.0f, 0.1f, 2.2f, 2.8f, 0.0f, 240, 240, 240);
         add_box(19.5f, 3.2f, 14.0f, 0.3f, 2.6f, 3.2f, 0.0f, 20, 50, 120);
-        add_box(19.2f, 3.2f, 14.0f, 0.1f, 2.2f, 2.8f, 0.0f, 240, 240, 240);
         add_box(8.0f, 3.2f, -19.5f, 3.2f, 2.6f, 0.3f, 0.0f, 20, 110, 50);
+        boxLayer = LY_DECOR;
+        add_box(-19.2f, 3.2f, 14.0f, 0.1f, 2.2f, 2.8f, 0.0f, 240, 240, 240);
+        add_box(19.2f, 3.2f, 14.0f, 0.1f, 2.2f, 2.8f, 0.0f, 240, 240, 240);
         add_box(8.0f, 3.2f, -19.2f, 2.8f, 2.2f, 0.1f, 0.0f, 240, 240, 240);
     } else {
+        boxLayer = LY_FURN;
         add_box(-18.0f, 1.6f, 14.0f, 0.2f, 1.2f, 3.0f, 0.0f, 230, 60, 200);
         add_box(18.0f, 1.6f, 14.0f, 0.2f, 1.2f, 3.0f, 0.0f, 60, 230, 255);
     }
 
     // tienda de guantes
     float shopH = H > 3.0f ? 3.6f : 1.8f;
+    boxLayer = LY_FURN;
     add_box(-16.0f, 0.6f, 6.0f, 0.7f, 0.6f, 3.0f, 0.0f, 250, 250, 250);
+    add_box(-19.4f, shopH * 0.7f, 6.0f, 0.3f, shopH * 0.6f, 3.6f, 0.0f, 50, 50, 62);
+    boxLayer = LY_DECOR;
     add_box(-16.0f, 1.25f, 6.0f, 0.75f, 0.06f, 3.05f, 0.0f, cr, cg, cb);
     for (int i = 0; i < N_GLOVES; i++)
-        add_box(-16.0f, 1.6f, 3.6f + i * 0.95f, 0.3f, 0.3f, 0.3f, 0.0f,
+        add_box(-16.0f, 1.5f, 3.2f + i * 0.51f, 0.2f, 0.2f, 0.2f, 0.0f,
                 (float)GL[i].r, (float)GL[i].g, (float)GL[i].b);
-    add_box(-19.4f, shopH * 0.7f, 6.0f, 0.3f, shopH * 0.6f, 3.6f, 0.0f, 50, 50, 62);
     add_box(-19.1f, shopH * 0.9f, 6.0f, 0.1f, 0.5f, 3.0f, 0.0f, cr, cg, cb);
 
     // tienda de animaciones
+    boxLayer = LY_FURN;
     add_box(16.0f, 0.6f, 6.0f, 0.7f, 0.6f, 3.0f, 0.0f, 250, 250, 250);
+    add_box(19.4f, shopH * 0.7f, 6.0f, 0.3f, shopH * 0.6f, 3.6f, 0.0f, 40, 60, 120);
+    boxLayer = LY_DECOR;
     add_box(16.0f, 1.25f, 6.0f, 0.75f, 0.06f, 3.05f, 0.0f, pr, pg, pb);
     for (int i = 0; i < N_ANIMS; i++)
         add_box(16.0f, 1.6f, 3.9f + i * 1.05f, 0.3f, 0.3f, 0.3f, 0.0f,
                 80.0f + i * 35.0f, 90.0f + i * 20.0f, 240.0f - i * 30.0f);
-    add_box(19.4f, shopH * 0.7f, 6.0f, 0.3f, shopH * 0.6f, 3.6f, 0.0f, 40, 60, 120);
     add_box(19.1f, shopH * 0.9f, 6.0f, 0.1f, 0.5f, 3.0f, 0.0f, 200, 220, 255);
 
     // banco
+    boxLayer = LY_FURN;
     add_box(-19.4f, shopH * 0.7f, -9.0f, 0.3f, shopH * 0.6f, 4.0f, 0.0f, 20, 90, 40);
-    add_box(-19.1f, shopH * 0.7f, -9.0f, 0.1f, shopH * 0.5f, 3.6f, 0.0f, 60, 220, 90);
     add_box(-16.0f, 1.0f, -9.0f, 0.6f, 1.0f, 1.6f, 0.0f, 40, 44, 56);
+    boxLayer = LY_DECOR;
+    add_box(-19.1f, shopH * 0.7f, -9.0f, 0.1f, shopH * 0.5f, 3.6f, 0.0f, 60, 220, 90);
     add_box(-15.35f, 1.4f, -9.0f, 0.06f, 0.5f, 1.2f, 0.0f, 90, 240, 120);
+    boxLayer = LY_OBJ;
     add_box(-9.0f, H * 0.43f, -13.0f, 0.5f, H * 0.43f, 0.5f, 0.0f, lr, lg, lb);
     add_box(-15.0f, H * 0.43f, -13.0f, 0.5f, H * 0.43f, 0.5f, 0.0f, lr, lg, lb);
     add_box(-12.0f, H * 0.86f, -13.0f, 3.5f, 0.4f, 0.5f, 0.0f, 60, 220, 90);
 
+    // zona de entrenamiento: maniqui y tablero
+    boxLayer = LY_FURN;
+    add_box(16.5f, 0.15f, -9.0f, 0.7f, 0.15f, 0.7f, 0.0f, 60, 60, 70);
+    add_box(19.4f, shopH * 0.7f, -9.0f, 0.3f, shopH * 0.6f, 3.0f, 0.0f, 120, 40, 40);
+    boxLayer = LY_DECOR;
+    add_box(16.5f, 0.95f, -9.0f, 0.18f, 0.65f, 0.18f, 0.0f, 150, 150, 160);
+    add_box(16.5f, 1.6f, -9.0f, 0.4f, 0.4f, 0.28f, 0.0f, 200, 60, 60);
+    add_box(16.5f, 2.25f, -9.0f, 0.22f, 0.22f, 0.22f, 0.0f, 225, 195, 160);
+    add_box(19.1f, shopH * 0.8f, -9.0f, 0.1f, 0.5f, 2.6f, 0.0f, 255, 200, 90);
+
     // pilares centrales
+    boxLayer = LY_OBJ;
     add_box(-8.0f, H * 0.43f, 0.0f, 0.7f, H * 0.43f, 0.7f, 0.0f, lr, lg, lb);
     add_box(8.0f, H * 0.43f, 0.0f, 0.7f, H * 0.43f, 0.7f, 0.0f, lr, lg, lb);
     add_box(-8.0f, H * 0.88f, 0.0f, 0.9f, 0.2f, 0.9f, 0.0f, cr, cg, cb);
     add_box(8.0f, H * 0.88f, 0.0f, 0.9f, 0.2f, 0.9f, 0.0f, cr, cg, cb);
+    boxLayer = LY_OBJ;
 }
 
 // colisiones sencillas del lobby
@@ -1010,6 +1194,7 @@ static void lobby_collide(Fighter *f) {
     if (f->z > 2.6f && f->z < 9.4f && f->x < -14.0f) f->x = -14.0f;
     if (f->z > 2.6f && f->z < 9.4f && f->x > 14.0f) f->x = 14.0f;
     if (f->z > -10.8f && f->z < -7.2f && f->x < -14.4f) f->x = -14.4f;
+    if (f->z > -10.8f && f->z < -7.2f && f->x > 15.4f) f->x = 15.4f;
     float px[2] = {-8.0f, 8.0f};
     for (int i = 0; i < 2; i++) {
         float dx = f->x - px[i], dz = f->z;
@@ -1083,11 +1268,10 @@ static void pad_to_input(const PadState *p, u32 pressed, Input *in) {
 }
 
 // ================================================================ estado general
-enum { ST_COUNT, ST_FIGHT, ST_RNDEND, ST_MATCHEND };
 static int menuSel, classSel, twoPlayer;
 static int state, roundNo, matchOver, matchWinner, roundWinner, koEnd;
 static float stT, roundTime, fightMsgT, msgT;
-static int rewMoney[2], rewXP[2], rewLevel[2];
+static int rewMoney[2], rewXP[2], rewLevel[2], rewStat[2][4];
 static const char *rewSkill[2];
 static int ui[2], uiSel[2], nearZone[2];
 static char uiMsg[2][40];
@@ -1098,16 +1282,32 @@ static float lobbyMsgT[2];
 static int layerNow[2];
 static V3 camState[2];
 static int camInit[2];
+static float matchDist[MAXF], matchEnergy[MAXF];
+static int matchSkills[MAXF];
+static char saveMsg[40];
+static float saveMsgT;
+static int mc_ok = 0;
+
+// ---- efectos de las estadisticas
+static float stat_dmg(const Profile *p) { return 1.0f + (p->stat[0] - 1) * 0.004f; }
+static float stat_move(const Profile *p) { return 1.0f + (p->stat[1] - 1) * 0.003f; }
+static float stat_atk(const Profile *p) { return 1.0f + (p->stat[2] - 1) * 0.004f; }
+static float stat_regen(const Profile *p) { return 14.0f + (p->stat[3] - 1) * 0.12f; }
 
 static void sync_cfg(int i) {
-    const GloveDef *g = &GL[PF[i].gloveEq];
-    CFG[i].level = PF[i].level;
-    CFG[i].dmgMul = 1.0f + g->bonus;
-    CFG[i].hpMax = 100.0f;
+    const Profile *p = &PF[i];
+    const GloveDef *g = &GL[p->gloveEq];
+    CFG[i].level = p->level;
+    CFG[i].dmgMul = (1.0f + g->dmg) * stat_dmg(p);
+    CFG[i].hpMax = 100.0f + (p->stat[3] - 1) * 0.3f;
     CFG[i].gr = g->r; CFG[i].gg = g->g; CFG[i].gb = g->b;
-    CFG[i].anim = PF[i].animEq;
+    CFG[i].anim = p->animEq;
     CFG[i].cpu = 0;
+    CFG[i].body = p->body;
     CFG[i].aiDelay = CFG[i].aiGuard = CFG[i].aiDodge = 0;
+    CFG[i].atkSpd = (1.0f + g->spd) * stat_atk(p);
+    CFG[i].moveMul = stat_move(p);
+    CFG[i].enRegen = stat_regen(p);
 }
 
 static void set_cpu_cfg(int i, int cls) {
@@ -1118,9 +1318,13 @@ static void set_cpu_cfg(int i, int cls) {
     CFG[i].gr = c->r; CFG[i].gg = c->g; CFG[i].gb = c->b;
     CFG[i].anim = 0;
     CFG[i].cpu = 1;
+    CFG[i].body = i & 1;
     CFG[i].aiDelay = c->delay;
     CFG[i].aiGuard = c->guard;
     CFG[i].aiDodge = c->dodge;
+    CFG[i].atkSpd = 1.0f + cls * 0.06f;
+    CFG[i].moveMul = 1.0f + cls * 0.05f;
+    CFG[i].enRegen = 14.0f + cls * 3.0f;
 }
 
 static void set_msg(int i, const char *s, float t) {
@@ -1128,12 +1332,87 @@ static void set_msg(int i, const char *s, float t) {
     lobbyMsgT[i] = t;
 }
 
+// ================================================================ guardar / cargar (memory card)
+#ifndef SAVE_DIR
+#define SAVE_DIR "mc0:BOXINGPS2"
+#endif
+#ifndef SAVE_FILE
+#define SAVE_FILE "mc0:BOXINGPS2/SAVE.DAT"
+#endif
+
+typedef struct { char magic[4]; int version; Profile pf[2]; } SaveData;
+
+static void mc_setup(void) {
+    int a = SifLoadModule("rom0:MCMAN", 0, NULL);
+    int b = SifLoadModule("rom0:MCSERV", 0, NULL);
+    if (a < 0 || b < 0) {
+        a = SifLoadModule("rom0:XMCMAN", 0, NULL);
+        b = SifLoadModule("rom0:XMCSERV", 0, NULL);
+    }
+    mc_ok = (a >= 0 && b >= 0);
+}
+
+static void sanitize_profile(Profile *p) {
+    if (p->level < 1) p->level = 1;
+    if (p->level > 999) p->level = 999;
+    if (p->xp < 0) p->xp = 0;
+    if (p->money < 0) p->money = 0;
+    if (p->bank < 0) p->bank = 0;
+    p->gloveOwn |= 1u;
+    p->animOwn |= 1u;
+    if (p->gloveEq < 0 || p->gloveEq >= N_GLOVES || !(p->gloveOwn & (1u << p->gloveEq))) p->gloveEq = 0;
+    if (p->animEq < 0 || p->animEq >= N_ANIMS || !(p->animOwn & (1u << p->animEq))) p->animEq = 0;
+    p->bonusClaimed = 0;
+    if (p->body != 0 && p->body != 1) p->body = 0;
+    if (p->won < 0) p->won = 0;
+    if (p->lost < 0) p->lost = 0;
+    for (int k = 0; k < 4; k++) {
+        if (p->stat[k] < 1) p->stat[k] = 1;
+        if (p->stat[k] > 100) p->stat[k] = 100;
+        if (p->statXp[k] < 0) p->statXp[k] = 0;
+    }
+}
+
+static int save_game(void) {
+    if (!mc_ok) return 0;
+    mkdir(SAVE_DIR, 0777);
+    FILE *f = fopen(SAVE_FILE, "wb");
+    if (!f) return 0;
+    SaveData sd;
+    memset(&sd, 0, sizeof(sd));
+    memcpy(sd.magic, "BXPS", 4);
+    sd.version = 1;
+    sd.pf[0] = PF[0];
+    sd.pf[1] = PF[1];
+    size_t n = fwrite(&sd, sizeof(sd), 1, f);
+    fclose(f);
+    return n == 1;
+}
+
+static int load_game(void) {
+    if (!mc_ok) return 0;
+    FILE *f = fopen(SAVE_FILE, "rb");
+    if (!f) return 0;
+    SaveData sd;
+    size_t n = fread(&sd, sizeof(sd), 1, f);
+    fclose(f);
+    if (n != 1 || memcmp(sd.magic, "BXPS", 4) != 0 || sd.version != 1) return 0;
+    PF[0] = sd.pf[0];
+    PF[1] = sd.pf[1];
+    sanitize_profile(&PF[0]);
+    sanitize_profile(&PF[1]);
+    return 1;
+}
+
+static void set_save_msg(const char *s) {
+    snprintf(saveMsg, sizeof(saveMsg), "%s", s);
+    saveMsgT = 2.5f;
+}
+
 // ================================================================ pelea
 static void fighter_reset(int idx, float x, float z) {
     Fighter *f = &F[idx];
-    int w = f->wins;
     memset(f, 0, sizeof(*f));
-    f->wins = w;
     f->x = x; f->z = z;
     f->hpMax = CFG[idx].hpMax;
     f->hp = f->hpMax;
@@ -1142,39 +1421,94 @@ static void fighter_reset(int idx, float x, float z) {
     f->strafeDir = 1.0f;
 }
 
+static void update_targets(void) {
+    for (int i = 0; i < nF; i++) {
+        int best = -1;
+        float bd = 1e9f;
+        for (int j = 0; j < nF; j++) {
+            if (teamOf[j] == teamOf[i]) continue;
+            float dx = F[j].x - F[i].x, dz = F[j].z - F[i].z;
+            float d = dx * dx + dz * dz;
+            if (F[j].hp <= 0.0f) d += 1e6f;
+            if (d < bd) { bd = d; best = j; }
+        }
+        tgt[i] = best >= 0 ? best : (i ^ 1);
+    }
+}
+
 static void reset_round(void) {
-    fighter_reset(0, 0.0f, -3.0f);
-    fighter_reset(1, 0.0f, 3.0f);
+    if (nF == 4) {
+        fighter_reset(0, -1.6f, -3.5f);
+        fighter_reset(1, 1.6f, -3.5f);
+        fighter_reset(2, -1.6f, 3.5f);
+        fighter_reset(3, 1.6f, 3.5f);
+    } else {
+        fighter_reset(0, 0.0f, -3.0f);
+        fighter_reset(1, 0.0f, 3.0f);
+    }
+    update_targets();
     state = ST_COUNT;
     stT = 3.0f;
     fightMsgT = 0;
 }
 
 static void reset_match(void) {
-    F[0].wins = 0; F[1].wins = 0;
+    teamWins[0] = teamWins[1] = 0;
     roundNo = 1;
     matchOver = 0;
     matchWinner = -1;
     roundWinner = -1;
-    dealtTotal[0] = dealtTotal[1] = 0;
+    memset(dealtTotal, 0, sizeof(dealtTotal));
+    memset(matchDist, 0, sizeof(matchDist));
+    memset(matchEnergy, 0, sizeof(matchEnergy));
+    memset(matchSkills, 0, sizeof(matchSkills));
     reset_round();
 }
 
-static void start_fight(void) {
+// kind: 0 = 1v1, 1 = 2v2, 2 = entrenamiento
+static void start_match(int kind, int from) {
+    practice = (kind == 2);
+    practiceFrom = from;
+    dummyAttacks = 0;
+    nF = (kind == 1) ? 4 : 2;
+    if (nF == 4) { teamOf[0] = 0; teamOf[1] = 0; teamOf[2] = 1; teamOf[3] = 1; }
+    else { teamOf[0] = 0; teamOf[1] = 1; }
     sync_cfg(0);
-    if (twoPlayer) sync_cfg(1);
-    else set_cpu_cfg(1, curClass);
+    if (kind == 2) {
+        CFG[0].level = 60;                 // todas las habilidades para practicar
+        set_cpu_cfg(1, 0);
+        CFG[1].hpMax = 100.0f;
+        CFG[1].dmgMul = 0.5f;
+        CFG[1].level = 8;
+    } else if (kind == 0) {
+        if (twoPlayer) sync_cfg(1);
+        else set_cpu_cfg(1, curClass);
+    } else {
+        if (twoPlayer) sync_cfg(1);
+        else {
+            set_cpu_cfg(1, curClass);      // aliado controlado por la CPU
+            CFG[1].level = PF[0].level;
+            CFG[1].hpMax = 100.0f;
+            CFG[1].dmgMul = 0.9f;
+        }
+        set_cpu_cfg(2, curClass);
+        set_cpu_cfg(3, curClass);
+    }
     mode = M_FIGHT;
     camInit[0] = camInit[1] = 0;
     memset(rewMoney, 0, sizeof(rewMoney));
     memset(rewXP, 0, sizeof(rewXP));
     memset(rewLevel, 0, sizeof(rewLevel));
+    memset(rewStat, 0, sizeof(rewStat));
     rewSkill[0] = rewSkill[1] = NULL;
     reset_match();
+    if (practice) { state = ST_FIGHT; roundTime = 999.0f; }
 }
 
 static void enter_lobby(int fresh) {
     mode = M_LOBBY;
+    practice = 0;
+    nF = 2;
     for (int i = 0; i < 2; i++) {
         float x = i == 0 ? -1.8f : 1.8f;
         float z = fresh ? -15.0f : 11.0f;
@@ -1191,10 +1525,12 @@ static void enter_lobby(int fresh) {
 
 static void resolve_hit(int a, int s, int hitNo) {
     Fighter *f = &F[a];
-    Fighter *o = &F[1 - a];
+    int ti = tgt[a];
+    Fighter *o = &F[ti];
     const Skill *sk = &SK[s];
     const FCfg *c = &CFG[a];
     if (sk->flags & FL_COUNTER) return;
+    if (o->hp <= 0.0f) return;
     float dx = o->x - f->x, dz = o->z - f->z;
     float dist = sqrtf(dx * dx + dz * dz);
     if (dist < 0.01f) dist = 0.01f;
@@ -1204,10 +1540,10 @@ static void resolve_hit(int a, int s, int hitNo) {
 
     // el rival esta en postura de CATCH: devuelve el golpe
     if (o->atk >= 0 && (SK[o->atk].flags & FL_COUNTER)) {
-        float cd = SK[o->atk].dmg * CFG[1 - a].dmgMul;
+        float cd = SK[o->atk].dmg * CFG[ti].dmgMul;
         f->hp -= cd;
         if (f->hp < 0) f->hp = 0;
-        dealtTotal[1 - a] += cd;
+        dealtTotal[ti] += cd;
         f->stun = 0.45f;
         f->flash = 0.15f;
         f->atk = -1;
@@ -1241,27 +1577,33 @@ static void resolve_hit(int a, int s, int hitNo) {
     o->hp -= dmg;
     if (o->hp < 0) o->hp = 0;
     dealtTotal[a] += dmg;
+    if (a == 0) { lastDmg = dmg; lastDmgT = 1.6f; }
 }
 
 static void fighter_update(int idx, const Input *in, float dt, float t) {
     Fighter *f = &F[idx];
-    Fighter *o = &F[1 - idx];
+    const FCfg *c = &CFG[idx];
+    if (f->hp <= 0.0f && !practice) {
+        f->atk = -1; f->guard = 0; f->moveAmt = 0; f->flash = 0;
+        return;
+    }
+    Fighter *o = &F[tgt[idx]];
     float dx = o->x - f->x, dz = o->z - f->z;
     float dist = sqrtf(dx * dx + dz * dz);
     if (dist < 0.01f) { dx = 0; dz = 1; dist = 1; }
     float fx = dx / dist, fz = dz / dist;
     float rx = fz, rz = -fx;
     f->yaw = atan2f(fx, fz);
+    float as = c->atkSpd;
 
-    if (f->cool > 0) f->cool -= dt;
+    if (f->cool > 0) f->cool -= dt * as;
     if (f->stun > 0) f->stun -= dt;
     if (f->flash > 0) f->flash -= dt;
     if (f->celeb) f->celebT += dt;
 
-    int canGuard = CFG[idx].level >= 1;
-    f->guard = (canGuard && in->guard && f->en > 1.0f && f->stun <= 0 && f->atk < 0 && f->dodgeT <= 0) ? 1 : 0;
-    if (f->guard) f->en -= COST_GUARD_PER_SEC * dt;
-    else f->en += 14.0f * dt;
+    f->guard = (in->guard && f->en > 1.0f && f->stun <= 0 && f->atk < 0 && f->dodgeT <= 0) ? 1 : 0;
+    if (f->guard) { f->en -= COST_GUARD_PER_SEC * dt; matchEnergy[idx] += COST_GUARD_PER_SEC * dt; }
+    else f->en += c->enRegen * dt;
     f->en = clampf(f->en, 0.0f, 100.0f);
 
     float mx = fx * in->my + rx * in->mx;
@@ -1272,8 +1614,10 @@ static void fighter_update(int idx, const Input *in, float dt, float t) {
     if (f->stun <= 0 && in->skill >= 0 && f->atk < 0 && f->cool <= 0 && f->dodgeT <= 0 &&
         !f->guard && state == ST_FIGHT) {
         const Skill *sk = &SK[in->skill];
-        if (CFG[idx].level >= sk->lvl && f->en >= sk->cost) {
+        if (c->level >= sk->lvl && f->en >= sk->cost) {
             f->en -= sk->cost;
+            matchEnergy[idx] += sk->cost;
+            matchSkills[idx]++;
             if (sk->flags & FL_DASH) {
                 f->dodgeT = sk->dur;
                 if (fabsf(in->mx) > 0.3f) {
@@ -1294,23 +1638,30 @@ static void fighter_update(int idx, const Input *in, float dt, float t) {
         }
     }
 
-    float spd = 4.5f;
+    float spd = 4.5f * c->moveMul;
     if (f->guard) spd *= 0.4f;
     if (f->atk >= 0) spd *= 0.3f;
     if (f->stun > 0) spd = 0;
+    float moved = 0.0f;
     if (f->dodgeT > 0) {
         f->x += f->ddx * 14.0f * dt;
         f->z += f->ddz * 14.0f * dt;
         f->dodgeT -= dt;
+        moved = 14.0f * dt;
+        f->moveAmt = 1.0f;
     } else {
         f->x += mx * spd * dt;
         f->z += mz * spd * dt;
+        moved = ml * spd * dt;
+        f->moveAmt = clampf(ml * (spd / (4.5f * c->moveMul)), 0.0f, 1.0f);
     }
+    matchDist[idx] += moved;
+    f->walk += dt * 10.0f * f->moveAmt;
 
     if (f->atk >= 0) {
         const Skill *sk = &SK[f->atk];
         int sidx = f->atk;
-        f->atkT -= dt;
+        f->atkT -= dt * as;
         float prog = (sk->dur - f->atkT) / sk->dur;
         while (f->atk >= 0 && f->hitsDone < sk->hits) {
             float thr = sk->hits > 1
@@ -1338,24 +1689,29 @@ static void keep_in_ring(Fighter *f) {
 }
 
 static void separate(void) {
-    float dx = F[1].x - F[0].x, dz = F[1].z - F[0].z;
-    float dist = sqrtf(dx * dx + dz * dz);
-    if (dist < 1.2f) {
-        if (dist < 0.01f) { dx = 1; dz = 0; dist = 1; }
-        float ov = (1.2f - dist) * 0.5f;
-        F[0].x -= dx / dist * ov; F[0].z -= dz / dist * ov;
-        F[1].x += dx / dist * ov; F[1].z += dz / dist * ov;
+    for (int i = 0; i < nF; i++) {
+        for (int j = i + 1; j < nF; j++) {
+            if (F[i].hp <= 0.0f || F[j].hp <= 0.0f) continue;
+            float dx = F[j].x - F[i].x, dz = F[j].z - F[i].z;
+            float dist = sqrtf(dx * dx + dz * dz);
+            if (dist < 1.2f) {
+                if (dist < 0.01f) { dx = 1; dz = 0; dist = 1; }
+                float ov = (1.2f - dist) * 0.5f;
+                F[i].x -= dx / dist * ov; F[i].z -= dz / dist * ov;
+                F[j].x += dx / dist * ov; F[j].z += dz / dist * ov;
+            }
+        }
     }
-    keep_in_ring(&F[0]);
-    keep_in_ring(&F[1]);
+    for (int i = 0; i < nF; i++) keep_in_ring(&F[i]);
 }
 
 static void ai_think(int idx, Input *in, float dt) {
     Fighter *a = &F[idx];
-    Fighter *t = &F[1 - idx];
+    Fighter *t = &F[tgt[idx]];
     const FCfg *c = &CFG[idx];
     memset(in, 0, sizeof(*in));
     in->skill = -1;
+    if (a->hp <= 0.0f) return;
     float dx = t->x - a->x, dz = t->z - a->z;
     float dist = sqrtf(dx * dx + dz * dz);
     if (a->aiT > 0) a->aiT -= dt;
@@ -1402,10 +1758,32 @@ static void ai_think(int idx, Input *in, float dt) {
     }
 }
 
+static void apply_stat_gain(int human) {
+    Profile *pf = &PF[human];
+    int gain[4];
+    gain[0] = (int)(dealtTotal[human] * 0.6f);
+    gain[1] = (int)(matchDist[human] * 0.5f);
+    gain[2] = matchSkills[human] * 3;
+    gain[3] = (int)(matchEnergy[human] * 0.4f);
+    for (int k = 0; k < 4; k++) {
+        rewStat[human][k] = 0;
+        if (pf->stat[k] >= 100) continue;
+        pf->statXp[k] += gain[k];
+        while (pf->stat[k] < 100 && pf->statXp[k] >= stat_need(pf->stat[k])) {
+            pf->statXp[k] -= stat_need(pf->stat[k]);
+            pf->stat[k]++;
+            rewStat[human][k]++;
+        }
+        if (pf->stat[k] >= 100) pf->statXp[k] = 0;
+    }
+}
+
 static void finish_match(void) {
     int nh = twoPlayer ? 2 : 1;
     for (int i = 0; i < nh; i++) {
-        int win = (matchWinner == i);
+        int win = (matchWinner == teamOf[i]);
+        if (win) PF[i].won++;
+        else if (matchWinner >= 0) PF[i].lost++;
         rewMoney[i] = win ? 300 : 0;
         PF[i].money += rewMoney[i];
         rewXP[i] = (int)(dealtTotal[i] * 0.5f) + (win ? 150 : 30);
@@ -1420,41 +1798,85 @@ static void finish_match(void) {
             if (n) rewSkill[i] = n;
         }
         PF[i].bank += PF[i].bank / 10;
+        apply_stat_gain(i);
+    }
+    if (save_game()) set_save_msg("PROGRESO GUARDADO");
+}
+
+static void team_status(int team, int *alive, float *hp) {
+    *alive = 0; *hp = 0;
+    for (int i = 0; i < nF; i++) {
+        if (teamOf[i] != team || F[i].hp <= 0.0f) continue;
+        (*alive)++;
+        *hp += F[i].hp;
     }
 }
 
 static void end_round(void) {
+    int a0, a1;
+    float h0, h1;
+    team_status(0, &a0, &h0);
+    team_status(1, &a1, &h1);
+    koEnd = (a0 == 0 || a1 == 0);
     int w = -1;
-    if (F[0].hp > F[1].hp) w = 0;
-    else if (F[1].hp > F[0].hp) w = 1;
-    koEnd = (F[0].hp <= 0 || F[1].hp <= 0);
+    if (a0 == 0 && a1 > 0) w = 1;
+    else if (a1 == 0 && a0 > 0) w = 0;
+    else if (a0 > 0 && a1 > 0) {
+        if (h0 > h1) w = 0;
+        else if (h1 > h0) w = 1;
+    }
     roundWinner = w;
-    if (w >= 0) { F[w].wins++; F[w].celeb = 1; F[w].celebT = 0; }
+    if (w >= 0) {
+        teamWins[w]++;
+        for (int i = 0; i < nF; i++)
+            if (teamOf[i] == w && F[i].hp > 0.0f) { F[i].celeb = 1; F[i].celebT = 0; }
+    }
     state = ST_RNDEND;
     stT = 3.0f;
     sfx_play(SFX_BELL);
-    matchOver = (F[0].wins >= 2 || F[1].wins >= 2 || roundNo >= 3);
+    matchOver = (teamWins[0] >= 2 || teamWins[1] >= 2 || roundNo >= 3);
     if (matchOver) {
-        if (F[0].wins > F[1].wins) matchWinner = 0;
-        else if (F[1].wins > F[0].wins) matchWinner = 1;
+        if (teamWins[0] > teamWins[1]) matchWinner = 0;
+        else if (teamWins[1] > teamWins[0]) matchWinner = 1;
         else matchWinner = -1;
         finish_match();
     }
 }
 
+static int is_human(int i) { return i == 0 || (i == 1 && twoPlayer); }
+
 static void game_step(float dt, float t, PadState *p, u32 *pressed) {
-    Input in0, in1;
-    memset(&in0, 0, sizeof(in0));
-    memset(&in1, 0, sizeof(in1));
-    in0.skill = in1.skill = -1;
+    Input in[MAXF];
+    memset(in, 0, sizeof(in));
+    for (int i = 0; i < MAXF; i++) in[i].skill = -1;
+    update_targets();
+    if (lastDmgT > 0) lastDmgT -= dt;
     if (state == ST_FIGHT) {
-        pad_to_input(&p[0], pressed[0], &in0);
-        if (twoPlayer) pad_to_input(&p[1], pressed[1], &in1);
-        else ai_think(1, &in1, dt);
+        pad_to_input(&p[0], pressed[0], &in[0]);
+        if (twoPlayer) pad_to_input(&p[1], pressed[1], &in[1]);
+        for (int i = 0; i < nF; i++) {
+            if (is_human(i)) continue;
+            if (practice) {
+                if (dummyAttacks) ai_think(i, &in[i], dt);
+            } else {
+                ai_think(i, &in[i], dt);
+            }
+        }
     }
-    fighter_update(0, &in0, dt, t);
-    fighter_update(1, &in1, dt, t + 1.7f);
+    for (int i = 0; i < nF; i++) fighter_update(i, &in[i], dt, t + i * 1.7f);
     separate();
+
+    if (practice) {
+        F[0].hp = F[0].hpMax;
+        F[0].en = 100.0f;
+        F[1].hp = fminf(F[1].hpMax, F[1].hp + 45.0f * dt);
+        if (!dummyAttacks) {
+            F[1].x += (0.0f - F[1].x) * 0.04f;
+            F[1].z += (3.0f - F[1].z) * 0.04f;
+        }
+        state = ST_FIGHT;
+        return;
+    }
 
     switch (state) {
     case ST_COUNT:
@@ -1466,14 +1888,18 @@ static void game_step(float dt, float t, PadState *p, u32 *pressed) {
             sfx_play(SFX_BELL);
         }
         break;
-    case ST_FIGHT:
+    case ST_FIGHT: {
         roundTime -= dt;
         if (fightMsgT > 0) fightMsgT -= dt;
-        if (F[0].hp <= 0 || F[1].hp <= 0 || roundTime <= 0) {
+        int a0, a1;
+        float h0, h1;
+        team_status(0, &a0, &h0);
+        team_status(1, &a1, &h1);
+        if (a0 == 0 || a1 == 0 || roundTime <= 0) {
             if (roundTime < 0) roundTime = 0;
             end_round();
         }
-        break;
+        break; }
     case ST_RNDEND:
         stT -= dt;
         if (stT <= 0) {
@@ -1487,32 +1913,49 @@ static void game_step(float dt, float t, PadState *p, u32 *pressed) {
 }
 
 // ================================================================ lobby: logica
+enum { UI_NONE = 0, UI_GLOVES, UI_ANIMS, UI_BANK, UI_PROFILE, UI_SETTINGS };
+
 static void ui_msg(int i, const char *s) {
     snprintf(uiMsg[i], sizeof(uiMsg[i]), "%s", s);
     uiMsgT[i] = 2.0f;
 }
 
+static int ui_count(int kind) {
+    switch (kind) {
+    case UI_GLOVES: return N_GLOVES;
+    case UI_ANIMS: return N_ANIMS;
+    case UI_BANK: return 4;
+    case UI_SETTINGS: return 2;
+    default: return 1;
+    }
+}
+
 static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navy) {
     Profile *pf = &PF[i];
-    int n = ui[i] == 1 ? N_GLOVES : (ui[i] == 2 ? N_ANIMS : 3);
+    int n = ui_count(ui[i]);
+    (void)p;
     if (navy > 0) uiSel[i] = (uiSel[i] + n - 1) % n;
     if (navy < 0) uiSel[i] = (uiSel[i] + 1) % n;
-    (void)p;
-    if (ui[i] == 2) {
+    if (ui[i] == UI_ANIMS) {
         F[i].celeb = 1;
         F[i].celebT += dt;
         CFG[i].anim = uiSel[i];
     }
+    if (ui[i] == UI_SETTINGS) {
+        F[i].yaw += dt * 1.3f;          // el avatar gira para ver el cuerpo elegido
+        CFG[i].body = uiSel[i];
+    }
     if (pressed[i] & PAD_CIRCLE) {
-        ui[i] = 0;
+        ui[i] = UI_NONE;
         F[i].celeb = 0;
         sync_cfg(i);
         return;
     }
     if (!(pressed[i] & PAD_CROSS)) return;
     int s = uiSel[i];
-    if (ui[i] == 1) {
+    if (ui[i] == UI_GLOVES) {
         if (pf->gloveOwn & (1u << s)) { pf->gloveEq = s; ui_msg(i, "EQUIPADO"); }
+        else if (pf->level < GL[s].req) ui_msg(i, "NIVEL REQUERIDO");
         else if (pf->money >= GL[s].price) {
             pf->money -= GL[s].price;
             pf->gloveOwn |= (1u << s);
@@ -1520,7 +1963,7 @@ static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navy) {
             ui_msg(i, "COMPRADO");
         } else ui_msg(i, "NO ALCANZA");
         sync_cfg(i);
-    } else if (ui[i] == 2) {
+    } else if (ui[i] == UI_ANIMS) {
         if (pf->animOwn & (1u << s)) { pf->animEq = s; ui_msg(i, "EQUIPADO"); }
         else if (pf->money >= ANIM_PRICE[s]) {
             pf->money -= ANIM_PRICE[s];
@@ -1528,17 +1971,24 @@ static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navy) {
             pf->animEq = s;
             ui_msg(i, "COMPRADO");
         } else ui_msg(i, "NO ALCANZA");
-    } else if (ui[i] == 3) {
+    } else if (ui[i] == UI_BANK) {
         if (s == 0) {
             if (pf->bonusClaimed) ui_msg(i, "YA RECLAMADO");
             else { pf->bonusClaimed = 1; pf->money += 500; ui_msg(i, "+500 B$"); }
         } else if (s == 1) {
             if (pf->money >= 300) { pf->money -= 300; pf->bank += 300; ui_msg(i, "DEPOSITADO"); }
             else ui_msg(i, "NO ALCANZA");
-        } else {
+        } else if (s == 2) {
             if (pf->bank > 0) { pf->money += pf->bank; pf->bank = 0; ui_msg(i, "RETIRADO"); }
             else ui_msg(i, "BANCO VACIO");
+        } else {
+            ui_msg(i, save_game() ? "PROGRESO GUARDADO" : "NO SE PUDO GUARDAR");
         }
+    } else if (ui[i] == UI_SETTINGS) {
+        pf->body = s;
+        ui_msg(i, "CUERPO ELEGIDO");
+        sync_cfg(i);
+        CFG[i].body = s;
     }
 }
 
@@ -1548,18 +1998,27 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
         Fighter *f = &F[i];
         if (lobbyMsgT[i] > 0) lobbyMsgT[i] -= dt;
         if (uiMsgT[i] > 0) uiMsgT[i] -= dt;
-        // truco de prueba: L1+R1+L2+R2 mantenidos + triangulo = +5 niveles
+        // trucos de prueba (mantener L1+R1+L2+R2): triangulo = +5 niveles, cuadrado = +5000 B$
         u32 all = PAD_L1 | PAD_R1 | PAD_L2 | PAD_R2;
-        if ((p[i].btn & all) == all && (pressed[i] & PAD_TRIANGLE)) {
+        int cheat = ((p[i].btn & all) == all);
+        if (cheat && (pressed[i] & PAD_TRIANGLE)) {
             PF[i].level += 5;
             set_msg(i, "TRUCO: +5 NIVELES", 2.0f);
             sync_cfg(i);
         }
+        if (cheat && (pressed[i] & PAD_SQUARE)) {
+            PF[i].money += 5000;
+            set_msg(i, "TRUCO: +5000 B$", 2.0f);
+        }
         if (ui[i]) {
             ui_update(i, dt, p, pressed, navy[i]);
             f->bob = sinf(t * 3.0f) * 0.02f;
+            f->moveAmt = 0;
             continue;
         }
+        if (!cheat && (pressed[i] & PAD_TRIANGLE)) { ui[i] = UI_PROFILE; uiSel[i] = 0; uiMsgT[i] = 0; continue; }
+        if (!cheat && (pressed[i] & PAD_SQUARE)) { ui[i] = UI_SETTINGS; uiSel[i] = PF[i].body; uiMsgT[i] = 0; continue; }
+
         float rot = p[i].rx;
         if (p[i].btn & PAD_R1) rot += 1.0f;
         if (p[i].btn & PAD_L1) rot -= 1.0f;
@@ -1571,9 +2030,12 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
         float mz = fz * p[i].ly + rz * p[i].lx;
         float ml = sqrtf(mx * mx + mz * mz);
         if (ml > 1.0f) { mx /= ml; mz /= ml; ml = 1.0f; }
-        f->x += mx * 7.0f * dt;
-        f->z += mz * 7.0f * dt;
+        float sp = 7.0f * CFG[i].moveMul;
+        f->x += mx * sp * dt;
+        f->z += mz * sp * dt;
         if (ml > 0.1f) f->yaw = atan2f(mx, mz);
+        f->moveAmt = ml;
+        f->walk += dt * 12.0f * ml;
         f->bob = sinf(t * (ml > 0.1f ? 12.0f : 3.0f)) * (ml > 0.1f ? 0.03f : 0.015f);
         lobby_collide(f);
 
@@ -1584,10 +2046,13 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
         }
         if (nearZone[i] >= 0 && (pressed[i] & PAD_CROSS)) {
             int k = ZN[nearZone[i]].kind;
-            if (k == Z_FIGHT) {
-                if (!(twoPlayer && ui[1 - i])) { start_fight(); return; }
+            if (k == Z_FIGHT || k == Z_2V2 || k == Z_TRAIN) {
+                if (!(twoPlayer && ui[1 - i])) {
+                    start_match(k == Z_FIGHT ? 0 : (k == Z_2V2 ? 1 : 2), M_LOBBY);
+                    return;
+                }
             } else {
-                ui[i] = k + 1;
+                ui[i] = (k == Z_GLOVES) ? UI_GLOVES : (k == Z_ANIMS ? UI_ANIMS : UI_BANK);
                 uiSel[i] = (k == Z_GLOVES) ? PF[i].gloveEq : (k == Z_ANIMS ? PF[i].animEq : 0);
                 uiMsgT[i] = 0;
             }
@@ -1598,7 +2063,8 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
 // ================================================================ HUD y pantallas
 static const char *name_of(int idx) {
     if (idx == 0) return "J1";
-    return twoPlayer ? "J2" : "CPU";
+    if (idx == 1) return twoPlayer ? "J2" : (nF == 4 ? "ALIADO" : "CPU");
+    return "CPU";
 }
 
 static void grad_rect(float x0, float y0, float x1, float y1, u64 top, u64 bot) {
@@ -1631,33 +2097,57 @@ static void draw_slot(float x, float y, float w, int icon, const char *label, in
 
 static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
     Fighter *L = &F[me];
-    Fighter *R = &F[1 - me];
+    int myTeam = teamOf[me];
     int big = vw >= 500;
     int ts = big ? 2 : 1;
     float bw = vw * 0.38f;
     float lx = vx + 14;
     float rx = vx + vw - 14 - bw;
     float top = vy + 24;
+    char buf[48];
 
     draw_text(lx, top - 4, ts, name_of(me), C(255, 255, 255));
-    draw_text(rx + bw - text_w(name_of(1 - me), ts), top - 4, ts, name_of(1 - me), C(255, 255, 255));
-    for (int i = 0; i < 2; i++) {
-        rect(lx + bw - 28 + i * 14, top - 4, 10, 10, i < L->wins ? C(255, 210, 40) : C(60, 60, 60));
-        rect(rx + i * 14, top - 4, 10, 10, i < R->wins ? C(255, 210, 40) : C(60, 60, 60));
-    }
     draw_bar(lx, top + 14, bw, 14, L->hp / L->hpMax, 0, C(60, 220, 70), C(80, 20, 20));
     draw_bar(lx, top + 34, bw * 0.8f, 8, L->en / 100.0f, 0, C(70, 160, 255), C(20, 30, 60));
-    draw_bar(rx, top + 14, bw, 14, R->hp / R->hpMax, 1, C(235, 60, 60), C(80, 20, 20));
-    draw_bar(rx + bw * 0.2f, top + 34, bw * 0.8f, 8, R->en / 100.0f, 1, C(70, 160, 255), C(20, 30, 60));
-
-    char buf[40];
-    int secs = (int)ceilf(roundTime);
-    if (state == ST_COUNT) secs = (int)ROUND_TIME;
-    if (secs < 0) secs = 0;
-    snprintf(buf, sizeof(buf), "%d", secs);
-    draw_text_c(vx + vw * 0.5f, top, big ? 4 : 3, buf, C(255, 255, 255));
-    snprintf(buf, sizeof(buf), "RONDA %d", roundNo);
-    draw_text_c(vx + vw * 0.5f, top + (big ? 26 : 22), ts, buf, C(255, 200, 80));
+    int ally = -1;
+    for (int i = 0; i < nF; i++) if (i != me && teamOf[i] == myTeam) ally = i;
+    if (ally >= 0) {
+        draw_text(lx, top + 48, 1, name_of(ally), C(200, 230, 255));
+        draw_bar(lx, top + 58, bw * 0.7f, 6, F[ally].hp / F[ally].hpMax, 0, C(90, 200, 255), C(30, 40, 60));
+    }
+    // rivales
+    int ec = 0;
+    for (int i = 0; i < nF; i++) {
+        if (teamOf[i] == myTeam) continue;
+        if (nF == 2) {
+            draw_text(rx + bw - text_w(name_of(i), ts), top - 4, ts, name_of(i), C(255, 255, 255));
+            draw_bar(rx, top + 14, bw, 14, F[i].hp / F[i].hpMax, 1, C(235, 60, 60), C(80, 20, 20));
+            draw_bar(rx + bw * 0.2f, top + 34, bw * 0.8f, 8, F[i].en / 100.0f, 1, C(70, 160, 255), C(20, 30, 60));
+        } else {
+            if (ec == 0) draw_text(rx + bw - text_w("RIVALES", ts), top - 4, ts, "RIVALES", C(255, 255, 255));
+            draw_bar(rx, top + 14 + ec * 18, bw, 10, F[i].hp / F[i].hpMax, 1, C(235, 60, 60), C(80, 20, 20));
+        }
+        ec++;
+    }
+    if (!practice) {
+        for (int i = 0; i < 2; i++) {
+            rect(lx + bw - 28 + i * 14, top - 4, 10, 10, i < teamWins[myTeam] ? C(255, 210, 40) : C(60, 60, 60));
+            rect(rx + i * 14, top - 4, 10, 10, i < teamWins[1 - myTeam] ? C(255, 210, 40) : C(60, 60, 60));
+        }
+        int secs = (int)ceilf(roundTime);
+        if (state == ST_COUNT) secs = (int)ROUND_TIME;
+        if (secs < 0) secs = 0;
+        snprintf(buf, sizeof(buf), "%d", secs);
+        draw_text_c(vx + vw * 0.5f, top, big ? 4 : 3, buf, C(255, 255, 255));
+        snprintf(buf, sizeof(buf), "RONDA %d", roundNo);
+        draw_text_c(vx + vw * 0.5f, top + (big ? 26 : 22), ts, buf, C(255, 200, 80));
+    } else {
+        draw_text_c(vx + vw * 0.5f, top, ts, "ENTRENA", C(255, 200, 80));
+        if (lastDmgT > 0) {
+            snprintf(buf, sizeof(buf), "DANO %d", (int)(lastDmg + 0.5f));
+            draw_text_c(vx + vw * 0.5f, vy + vh * 0.28f, big ? 4 : 3, buf, C(255, 230, 90));
+        }
+    }
 
     // habilidades abajo (segun la capa L1/L2/R2 que se mantenga)
     float bsz = big ? 60.0f : 54.0f;
@@ -1688,6 +2178,11 @@ static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
     draw_slot(bx + 4 * (bsz + gap), by, bsz, 3, "GUARDIA", idle && L->en > 1.0f, L->guard, 0,
               C(255, 255, 255), ts, 0);
     if (layer > 0) draw_text(bx, by - 14, ts, LAYER_NAME[layer], C(255, 220, 60));
+    if (practice) {
+        snprintf(buf, sizeof(buf), "START: DUMMY %s  SELECT: SALIR", dummyAttacks ? "ATACA" : "QUIETO");
+        draw_text_c(vx + vw * 0.5f, by - 28, 1, buf, C(220, 220, 220));
+        return;
+    }
 
     float cy = vy + vh * 0.28f;
     float cx = vx + vw * 0.5f;
@@ -1699,14 +2194,21 @@ static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
     } else if (state == ST_RNDEND) {
         draw_text_c(cx, cy, big ? 8 : 6, koEnd ? "KO!" : "TIEMPO", C(255, 70, 60));
         if (roundWinner >= 0) {
-            snprintf(buf, sizeof(buf), "PUNTO %s", name_of(roundWinner));
+            if (nF == 2) {
+                int wi = (teamOf[0] == roundWinner) ? 0 : 1;
+                snprintf(buf, sizeof(buf), "PUNTO %s", name_of(wi));
+            } else {
+                snprintf(buf, sizeof(buf), "PUNTO %s", roundWinner == myTeam ? "TU EQUIPO" : "RIVALES");
+            }
             draw_text_c(cx, cy + (big ? 60 : 44), ts + 1, buf, C(255, 255, 255));
         }
     } else if (state == ST_MATCHEND) {
-        if (matchWinner >= 0) snprintf(buf, sizeof(buf), "GANA %s", name_of(matchWinner));
-        else snprintf(buf, sizeof(buf), "EMPATE");
-        draw_text_c(cx, cy, big ? 7 : 5, buf, C(255, 220, 60));
-        float yy = cy + (big ? 58 : 42);
+        if (matchWinner >= 0) {
+            if (nF == 2) snprintf(buf, sizeof(buf), "GANA %s", name_of(matchWinner == teamOf[0] ? 0 : 1));
+            else snprintf(buf, sizeof(buf), "%s", matchWinner == myTeam ? "GANA TU EQUIPO" : "GANAN RIVALES");
+        } else snprintf(buf, sizeof(buf), "EMPATE");
+        draw_text_c(cx, cy, big ? 6 : 4, buf, C(255, 220, 60));
+        float yy = cy + (big ? 52 : 36);
         int nh = twoPlayer ? 2 : 1;
         if (me < nh) {
             if (rewMoney[me] > 0) {
@@ -1727,46 +2229,65 @@ static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
                     yy += big ? 20 : 14;
                 }
             }
+            int shown = 0;
+            for (int k = 0; k < 4 && shown < 2; k++) {
+                if (rewStat[me][k] <= 0) continue;
+                snprintf(buf, sizeof(buf), "%s +%d", STAT_NAME[k], rewStat[me][k]);
+                draw_text_c(cx, yy, ts, buf, C(255, 190, 90));
+                yy += big ? 18 : 12;
+                shown++;
+            }
         }
-        draw_text_c(cx, yy + 6, ts, "START: VOLVER AL LOBBY", C(255, 255, 255));
+        draw_text_c(cx, yy + 4, ts, "START: VOLVER AL LOBBY", C(255, 255, 255));
     }
 }
 
-static void draw_ui_panel(int me, float vx, float vy, float vw, float vh) {
+// ---- paneles del lobby (tiendas, banco, perfil, ajustes)
+static void panel_box(float x, float y, float w, float h) {
+    rect(x - 3, y - 3, w + 6, h + 6, C(255, 160, 40));
+    rect(x, y, w, h, C(24, 24, 34));
+}
+
+static void draw_list_panel(int me, float vx, float vy, float vw, float vh) {
     int big = vw >= 500;
     int ts = big ? 2 : 1;
     int kind = ui[me];
-    int n = kind == 1 ? N_GLOVES : (kind == 2 ? N_ANIMS : 3);
+    int n = ui_count(kind);
+    int vis = n < 6 ? n : 6;
+    int start = uiSel[me] - vis / 2;
+    if (start < 0) start = 0;
+    if (start > n - vis) start = n - vis;
     float rowH = big ? 26.0f : 20.0f;
     float w = vw - 24.0f;
-    if (w > 330.0f) w = 330.0f;
-    float h = n * rowH + (big ? 90.0f : 76.0f);
+    if (w > 340.0f) w = 340.0f;
+    float h = vis * rowH + (big ? 104.0f : 84.0f);
     float x = vx + (vw - w) * 0.5f;
-    float y = vy + vh * 0.16f;
-    rect(x - 3, y - 3, w + 6, h + 6, C(255, 160, 40));
-    rect(x, y, w, h, C(24, 24, 34));
-    const char *title = kind == 1 ? "TIENDA DE GUANTES" : (kind == 2 ? "ANIMACIONES" : "BANCO");
+    float y = vy + vh * 0.12f;
+    panel_box(x, y, w, h);
+    const char *title = kind == UI_GLOVES ? "TIENDA DE GUANTES" : (kind == UI_ANIMS ? "ANIMACIONES" : "BANCO");
     draw_text_c(x + w * 0.5f, y + 8, ts, title, C(255, 200, 80));
-    char buf[48];
+    char buf[64];
     snprintf(buf, sizeof(buf), "B$ %d", PF[me].money);
     draw_text(x + 10, y + 8 + (big ? 20 : 12), ts, buf, C(255, 215, 60));
-    if (kind == 3) {
+    if (kind == UI_BANK) {
         snprintf(buf, sizeof(buf), "AHORRADO %d", PF[me].bank);
         draw_text(x + w - 10 - text_w(buf, ts), y + 8 + (big ? 20 : 12), ts, buf, C(120, 255, 160));
     }
     float ry = y + (big ? 52.0f : 40.0f);
-    for (int i = 0; i < n; i++) {
-        float yy = ry + i * rowH;
+    for (int r = 0; r < vis; r++) {
+        int i = start + r;
+        float yy = ry + r * rowH;
         if (i == uiSel[me]) rect(x + 4, yy - 2, w - 8, rowH - 2, C(70, 70, 100));
         char name[32], st[24];
-        u64 sc = C(220, 220, 220);
-        if (kind == 1) {
+        u64 stc = C(255, 215, 60);
+        if (kind == UI_GLOVES) {
             snprintf(name, sizeof(name), "%s", GL[i].name);
             rect(x + 10, yy, rowH - 8, rowH - 8, C(GL[i].r, GL[i].g, GL[i].b));
             if (PF[me].gloveEq == i) snprintf(st, sizeof(st), "EQUIPADO");
             else if (PF[me].gloveOwn & (1u << i)) snprintf(st, sizeof(st), "TENGO");
+            else if (PF[me].level < GL[i].req) { snprintf(st, sizeof(st), "NIVEL %d", GL[i].req); stc = C(255, 110, 110); }
             else snprintf(st, sizeof(st), "%d", GL[i].price);
-        } else if (kind == 2) {
+        } else if (kind == UI_ANIMS) {
             snprintf(name, sizeof(name), "%s", ANIM_NAME[i]);
             if (PF[me].animEq == i) snprintf(st, sizeof(st), "EQUIPADO");
             else if (PF[me].animOwn & (1u << i)) snprintf(st, sizeof(st), "TENGO");
@@ -1778,50 +2299,172 @@ static void draw_ui_panel(int me, float vx, float vy, float vw, float vh) {
             } else if (i == 1) {
                 snprintf(name, sizeof(name), "DEPOSITAR 300");
                 snprintf(st, sizeof(st), "+10%%");
-            } else {
+            } else if (i == 2) {
                 snprintf(name, sizeof(name), "RETIRAR TODO");
                 snprintf(st, sizeof(st), "%d", PF[me].bank);
+            } else {
+                snprintf(name, sizeof(name), "GUARDAR PARTIDA");
+                st[0] = 0;
             }
         }
-        draw_text(x + (kind == 3 ? 12 : rowH + 8), yy + 2, ts, name, sc);
-        draw_text(x + w - 10 - text_w(st, ts), yy + 2, ts, st, C(255, 215, 60));
+        draw_text(x + (kind == UI_BANK ? 12 : rowH + 8), yy + 2, ts, name, C(220, 220, 220));
+        if (st[0]) draw_text(x + w - 10 - text_w(st, ts), yy + 2, ts, st, stc);
+    }
+    if (n > vis) {
+        // marcador de desplazamiento
+        float sh = vis * rowH - 6;
+        float thumb = sh * vis / (float)n;
+        float ty = ry + (sh - thumb) * (n > 1 ? start / (float)(n - vis) : 0);
+        rect(x + w - 6, ry, 3, sh, C(50, 50, 70));
+        rect(x + w - 6, ty, 3, thumb, C(255, 160, 40));
+    }
+    float fy = y + h - (big ? 52.0f : 40.0f);
+    if (kind == UI_GLOVES) {
+        snprintf(buf, sizeof(buf), "DANO +%d%%  VELOC +%d%%", (int)(GL[uiSel[me]].dmg * 100 + 0.5f),
+                 (int)(GL[uiSel[me]].spd * 100 + 0.5f));
+        draw_text_c(x + w * 0.5f, fy, ts, buf, C(160, 220, 255));
     }
     if (uiMsgT[me] > 0)
-        draw_text_c(x + w * 0.5f, y + h - (big ? 36 : 28), ts, uiMsg[me], C(120, 255, 140));
-    draw_text_c(x + w * 0.5f, y + h - (big ? 18 : 12), 1, "X: ELEGIR   O: SALIR", C(180, 180, 180));
+        draw_text_c(x + w * 0.5f, y + h - (big ? 34 : 26), ts, uiMsg[me], C(120, 255, 140));
+    draw_text_c(x + w * 0.5f, y + h - (big ? 16 : 12), 1, "X: ELEGIR   O: SALIR", C(180, 180, 180));
+}
+
+static void draw_profile_panel(int me, float vx, float vy, float vw, float vh) {
+    int big = vw >= 500;
+    int ts = big ? 2 : 1;
+    float w = vw - 24.0f;
+    if (w > 340.0f) w = 340.0f;
+    float lh = big ? 22.0f : 16.0f;
+    float h = lh * 10 + 24;
+    float x = vx + (vw - w) * 0.5f;
+    float y = vy + vh * 0.10f;
+    panel_box(x, y, w, h);
+    const Profile *p = &PF[me];
+    char buf[64];
+    snprintf(buf, sizeof(buf), "PERFIL %s", name_of(me));
+    draw_text_c(x + w * 0.5f, y + 8, ts, buf, C(255, 200, 80));
+    float yy = y + 12 + lh;
+    snprintf(buf, sizeof(buf), "NIVEL %d", p->level);
+    draw_text(x + 12, yy, ts, buf, C(120, 220, 255));
+    draw_bar(x + w - 12 - 100, yy + 2, 100, 8, p->xp / (float)xp_needed(p->level), 0, C(120, 220, 255), C(20, 30, 50));
+    yy += lh;
+    snprintf(buf, sizeof(buf), "PARTIDAS GANADAS: %d", p->won);
+    draw_text(x + 12, yy, ts, buf, C(120, 255, 140)); yy += lh;
+    snprintf(buf, sizeof(buf), "PARTIDAS PERDIDAS: %d", p->lost);
+    draw_text(x + 12, yy, ts, buf, C(255, 120, 120)); yy += lh;
+    int total = p->won + p->lost;
+    snprintf(buf, sizeof(buf), "TOTAL: %d  VICTORIAS: %d%%", total, total ? (p->won * 100 / total) : 0);
+    draw_text(x + 12, yy, ts, buf, C(235, 235, 235)); yy += lh;
+    snprintf(buf, sizeof(buf), "CUERPO: %s", BODY_NAME[p->body & 1]);
+    draw_text(x + 12, yy, ts, buf, C(235, 235, 235)); yy += lh;
+    snprintf(buf, sizeof(buf), "GUANTES: %s", GL[p->gloveEq].name);
+    draw_text(x + 12, yy, ts, buf, C(235, 235, 235)); yy += lh;
+    snprintf(buf, sizeof(buf), "B$ %d  BANCO %d", p->money, p->bank);
+    draw_text(x + 12, yy, ts, buf, C(255, 215, 60)); yy += lh;
+    for (int k = 0; k < 4 && big; k++) {
+        (void)k;
+    }
+    snprintf(buf, sizeof(buf), "F%d V%d D%d R%d", p->stat[0], p->stat[1], p->stat[2], p->stat[3]);
+    draw_text(x + 12, yy, ts, buf, C(255, 190, 90));
+    draw_text_c(x + w * 0.5f, y + h - (big ? 16 : 12), 1, "O: SALIR", C(180, 180, 180));
+}
+
+static void draw_settings_panel(int me, float vx, float vy, float vw, float vh) {
+    int big = vw >= 500;
+    int ts = big ? 2 : 1;
+    float w = vw * 0.52f;
+    float rowH = big ? 28.0f : 20.0f;
+    float h = rowH * 2 + (big ? 100.0f : 78.0f);
+    float x = vx + vw - w - 10;
+    float y = vy + vh * 0.2f;
+    panel_box(x, y, w, h);
+    draw_text_c(x + w * 0.5f, y + 8, ts, "AJUSTES", C(255, 200, 80));
+    draw_text_c(x + w * 0.5f, y + 8 + (big ? 22 : 14), ts, "TIPO DE CUERPO", C(200, 200, 220));
+    float ry = y + (big ? 56.0f : 40.0f);
+    for (int i = 0; i < 2; i++) {
+        float yy = ry + i * rowH;
+        if (i == uiSel[me]) rect(x + 4, yy - 2, w - 8, rowH - 2, C(70, 70, 100));
+        draw_text(x + 14, yy + 2, ts, BODY_NAME[i], C(235, 235, 235));
+        if (PF[me].body == i) draw_text(x + w - 12 - text_w("ACTUAL", ts), yy + 2, ts, "ACTUAL", C(120, 255, 140));
+    }
+    if (uiMsgT[me] > 0)
+        draw_text_c(x + w * 0.5f, y + h - (big ? 34 : 26), ts, uiMsg[me], C(120, 255, 140));
+    draw_text_c(x + w * 0.5f, y + h - (big ? 16 : 12), 1, "X: ELEGIR   O: SALIR", C(180, 180, 180));
+}
+
+// barra de estadisticas (solo en el lobby)
+static void draw_stats_panel(int me, float vx, float vy, float vw, float vh) {
+    int big = vw >= 500;
+    int ts = big ? 2 : 1;
+    const Profile *p = &PF[me];
+    float w = big ? 210.0f : 150.0f;
+    float rowH = big ? 18.0f : 14.0f;
+    float x = vx + 10;
+    float bottom = vy + vh - 30;
+    float barsTop = bottom - 5 * (rowH + 2);
+    float btnH = big ? 22.0f : 18.0f;
+    float btnY = barsTop - btnH - 5;
+
+    // botones PERFIL y AJUSTES
+    float bwid = (w - 4) * 0.5f;
+    rect(x - 2, btnY - 2, w + 4, btnH + 4, C(0, 0, 0));
+    rect(x, btnY, bwid, btnH, C(40, 44, 60));
+    rect(x + bwid + 4, btnY, bwid, btnH, C(40, 44, 60));
+    draw_icon(2, x + 8, btnY + btnH * 0.5f, 4, C(80, 220, 160));
+    draw_text(x + 16, btnY + btnH * 0.5f - (big ? 5 : 3), ts, "PERFIL", C(255, 255, 255));
+    draw_icon(0, x + bwid + 12, btnY + btnH * 0.5f, 4, C(230, 120, 200));
+    draw_text(x + bwid + 20, btnY + btnH * 0.5f - (big ? 5 : 3), ts, "AJUSTES", C(255, 255, 255));
+
+    const char *names[5] = {"NIVEL", "FUERZA", "VELOC.", "DESTREZA", "RESIST."};
+    int cols[5][3] = {{70, 190, 220}, {215, 55, 65}, {55, 90, 235}, {250, 165, 35}, {55, 195, 100}};
+    int lv[5] = {p->level, p->stat[0], p->stat[1], p->stat[2], p->stat[3]};
+    float fr[5];
+    fr[0] = p->xp / (float)xp_needed(p->level);
+    for (int k = 0; k < 4; k++)
+        fr[k + 1] = p->stat[k] >= 100 ? 1.0f : p->statXp[k] / (float)stat_need(p->stat[k]);
+    for (int r = 0; r < 5; r++) {
+        float y = barsTop + r * (rowH + 2);
+        rect(x - 2, y - 1, w + 4, rowH + 2, C(0, 0, 0));
+        rect(x, y, w, rowH, C(cols[r][0] / 4, cols[r][1] / 4, cols[r][2] / 4));
+        float fw = w * clampf(fr[r], 0.0f, 1.0f);
+        if (fw >= 1.0f) rect(x, y, fw, rowH, C(cols[r][0], cols[r][1], cols[r][2]));
+        char buf[24];
+        snprintf(buf, sizeof(buf), "LV.%d", lv[r]);
+        draw_text(x + 4, y + (rowH - (ts * 5)) * 0.5f, ts, names[r], C(255, 255, 255));
+        draw_text(x + w - 4 - text_w(buf, ts), y + (rowH - (ts * 5)) * 0.5f, ts, buf, C(255, 255, 255));
+    }
 }
 
 static void draw_lobby_hud(int me, float vx, float vy, float vw, float vh) {
     int big = vw >= 500;
     int ts = big ? 2 : 1;
-    char buf[48];
+    char buf[64];
     draw_text(vx + 14, vy + 18, ts, CL[curClass].name, C(CL[curClass].r, CL[curClass].g, CL[curClass].b));
-    snprintf(buf, sizeof(buf), "%s NIVEL %d", name_of(me), PF[me].level);
-    draw_text(vx + 14, vy + 18 + (big ? 20 : 12), ts, buf, C(255, 255, 255));
-    float need = (float)xp_needed(PF[me].level);
-    draw_bar(vx + 14, vy + 18 + (big ? 42 : 26), big ? 150.0f : 110.0f, 6, PF[me].xp / need, 0,
-             C(120, 220, 255), C(20, 30, 50));
-    snprintf(buf, sizeof(buf), "B$ %d", PF[me].money);
-    draw_text(vx + 14, vy + 18 + (big ? 56 : 38), ts, buf, C(255, 215, 60));
+    snprintf(buf, sizeof(buf), "%s  B$ %d", name_of(me), PF[me].money);
+    draw_text(vx + 14, vy + 18 + (big ? 20 : 12), ts, buf, C(255, 215, 60));
     if (PF[me].bank > 0) {
         snprintf(buf, sizeof(buf), "BANCO %d", PF[me].bank);
-        draw_text(vx + 14, vy + 18 + (big ? 76 : 50), ts, buf, C(120, 255, 160));
+        draw_text(vx + 14, vy + 18 + (big ? 40 : 24), ts, buf, C(120, 255, 160));
     }
 
-    if (ui[me]) {
-        draw_ui_panel(me, vx, vy, vw, vh);
-        return;
-    }
+    if (ui[me] == UI_GLOVES || ui[me] == UI_ANIMS || ui[me] == UI_BANK) { draw_list_panel(me, vx, vy, vw, vh); return; }
+    if (ui[me] == UI_PROFILE) { draw_profile_panel(me, vx, vy, vw, vh); return; }
+    if (ui[me] == UI_SETTINGS) { draw_settings_panel(me, vx, vy, vw, vh); return; }
+
+    draw_stats_panel(me, vx, vy, vw, vh);
+
     if (nearZone[me] >= 0) {
         int z = nearZone[me];
-        if (ZN[z].kind == Z_FIGHT)
-            snprintf(buf, sizeof(buf), "X: PELEAR %s", twoPlayer ? "J1 VS J2" : "VS CPU");
-        else
-            snprintf(buf, sizeof(buf), "X: %s", ZN[z].label);
-        draw_text_c(vx + vw * 0.5f, vy + vh - 50, ts, buf, C(255, 255, 255));
+        int k = ZN[z].kind;
+        if (k == Z_FIGHT) snprintf(buf, sizeof(buf), "X: PELEA 1V1 %s", twoPlayer ? "J1 VS J2" : "VS CPU");
+        else if (k == Z_2V2) snprintf(buf, sizeof(buf), "X: 2V2 %s", twoPlayer ? "J1+J2 VS CPU" : "CON ALIADO");
+        else snprintf(buf, sizeof(buf), "X: %s", ZN[z].label);
+        draw_text_c(vx + vw * 0.5f, big ? vy + vh - 58 : vy + vh * 0.56f, ts, buf, C(255, 255, 255));
     }
     if (lobbyMsgT[me] > 0)
         draw_text_c(vx + vw * 0.5f, vy + vh * 0.3f, ts + 1, lobbyMsg[me], C(255, 220, 60));
+    if (me == 0 && saveMsgT > 0)
+        draw_text_c(vx + vw * 0.5f, vy + vh * 0.4f, ts, saveMsg, C(120, 255, 160));
     if (me == 0) {
         if (msgT > 0)
             draw_text_c(vx + vw * 0.5f, vy + vh - 18, 1, "CONECTA OTRO CONTROL Y PRESIONA START", C(255, 255, 120));
@@ -1842,6 +2485,12 @@ static void draw_world_labels(int me, float vx, float vy, float vw, float vh) {
         if (sx < vx - 60 || sx > vx + vw + 60 || sy < vy - 20 || sy > vy + vh + 20) continue;
         draw_text_c(sx, sy, d < 14.0f ? 2 : 1, ZN[i].label, C(255, 255, 255));
     }
+    {
+        float sx, sy, d;
+        if (project_point(v3(0.0f, 5.8f, 19.3f), &sx, &sy, &d) && d < 40.0f &&
+            sx > vx - 60 && sx < vx + vw + 60 && sy > vy - 20 && sy < vy + vh + 20)
+            draw_text_c(sx, sy, d < 16.0f ? 2 : 1, "ARENA", C(255, 220, 120));
+    }
     int nh = twoPlayer ? 2 : 1;
     for (int i = 0; i < nh; i++) {
         float sx, sy, d;
@@ -1855,18 +2504,34 @@ static u64 scissor_bits(int x0, int x1, int y0, int y1) {
     return ((u64)x0) | ((u64)x1 << 16) | ((u64)y0 << 32) | ((u64)y1 << 48);
 }
 
+static void shirt_color(int i, float *r, float *g, float *b) {
+    static const float two[2][3] = {{235, 235, 235}, {200, 40, 40}};
+    static const float four[4][3] = {{235, 235, 235}, {130, 190, 255}, {200, 40, 40}, {230, 120, 40}};
+    const float *c = (nF == 4) ? four[i & 3] : two[i & 1];
+    *r = c[0]; *g = c[1]; *b = c[2];
+}
+
 static void render_view(int me, int vx, int vy, int vw, int vh) {
     gsKit_set_scissor(gs, scissor_bits(vx, vx + vw - 1, vy, vy + vh - 1));
     scrCX = vx + vw * 0.5f;
     scrCY = vy + vh * 0.5f;
     focal = (float)gs->Height;
+    set_viewport(vx, vy, vw, vh);
 
     if (mode == M_LOBBY) {
         Fighter *a = &F[me];
         float cyaw = camYaw[me];
-        V3 pos = v3(a->x - sinf(cyaw) * 7.0f, 4.2f, a->z - cosf(cyaw) * 7.0f);
-        cam_setup(pos, v3(a->x, 1.3f, a->z));
+        V3 pos, target;
+        if (ui[me] == UI_SETTINGS) {      // camara cerca para ver el cuerpo
+            pos = v3(a->x - sinf(cyaw) * 4.8f, 2.1f, a->z - cosf(cyaw) * 4.8f);
+            target = v3(a->x + cosf(cyaw) * 1.1f, 1.25f, a->z - sinf(cyaw) * 1.1f);
+        } else {
+            pos = v3(a->x - sinf(cyaw) * 7.0f, 4.2f, a->z - cosf(cyaw) * 7.0f);
+            target = v3(a->x, 1.3f, a->z);
+        }
+        cam_setup(pos, target);
         draw_lobby(curClass);
+        boxLayer = LY_OBJ;
         int nh = twoPlayer ? 2 : 1;
         for (int i = 0; i < nh; i++)
             draw_boxer(i, i == 0 ? 235.0f : 200.0f, i == 0 ? 235.0f : 60.0f, i == 0 ? 245.0f : 60.0f);
@@ -1878,7 +2543,7 @@ static void render_view(int me, int vx, int vy, int vw, int vh) {
         return;
     }
 
-    Fighter *a = &F[me], *b = &F[1 - me];
+    Fighter *a = &F[me], *b = &F[tgt[me]];
     float dx = b->x - a->x, dz = b->z - a->z;
     float d = sqrtf(dx * dx + dz * dz);
     if (d < 0.01f) { dx = 0; dz = 1; d = 1; }
@@ -1891,8 +2556,12 @@ static void render_view(int me, int vx, int vy, int vw, int vh) {
     cam_setup(camState[me], v3((a->x + b->x) * 0.5f, 1.0f, (a->z + b->z) * 0.5f));
 
     draw_ring(curClass);
-    draw_boxer(0, 235, 235, 235);
-    draw_boxer(1, 200, 40, 40);
+    boxLayer = LY_OBJ;
+    for (int i = 0; i < nF; i++) {
+        float r, g, bl;
+        shirt_color(i, &r, &g, &bl);
+        draw_boxer(i, r, g, bl);
+    }
     flush_items();
     gsKit_queue_exec(gs);
 
@@ -1905,9 +2574,12 @@ static void full_view(void) {
     scrCX = gs->Width * 0.5f;
     scrCY = gs->Height * 0.5f;
     focal = (float)gs->Height;
+    set_viewport(0, 0, gs->Width, gs->Height);
 }
 
 static void title_scene_init(void) {
+    nF = 2;
+    practice = 0;
     for (int i = 0; i < 2; i++) {
         memset(&F[i], 0, sizeof(F[i]));
         F[i].atk = -1;
@@ -1917,8 +2589,10 @@ static void title_scene_init(void) {
         sync_cfg(i);
     }
     CFG[1].gr = 40; CFG[1].gg = 90; CFG[1].gb = 230;
+    CFG[1].body = 1;
 }
 
+#define TITLE_ITEMS 5
 static void render_title(float t) {
     full_view();
     float W = (float)gs->Width, H = (float)gs->Height;
@@ -1926,26 +2600,26 @@ static void render_title(float t) {
     cam_setup(v3(sinf(ang) * 11.0f, 4.5f, cosf(ang) * 11.0f), v3(0, 1.2f, 0));
     F[0].bob = sinf(t * 3.0f) * 0.03f;
     F[1].bob = sinf(t * 3.0f + 1.0f) * 0.03f;
+    boxLayer = LY_OBJ;
     draw_ring(0);
     draw_boxer(0, 235, 235, 235);
     draw_boxer(1, 200, 40, 40);
     flush_items();
     gsKit_queue_exec(gs);
 
-    // panel naranja inclinado
     u64 cTop = C(235, 60, 50), cBot = C(255, 150, 40);
     gsKit_prim_triangle_gouraud(gs, 0, 0, 340, 0, 290, H, 1, cTop, cTop, cBot);
     gsKit_prim_triangle_gouraud(gs, 0, 0, 290, H, 0, H, 1, cTop, cBot, cBot);
-    draw_text(24, 40, 5, "GAME MENU", C(255, 255, 255));
-    static const char *items[2] = {"CLASSES", "TUTORIAL"};
-    for (int i = 0; i < 2; i++) {
-        float y = 150.0f + i * 58.0f;
-        int sc = 4;
+    draw_text(24, 36, 5, "GAME MENU", C(255, 255, 255));
+    static const char *items[TITLE_ITEMS] = {"CLASSES", "ENTRENAMIENTO", "TUTORIAL", "GUARDAR", "CARGAR"};
+    for (int i = 0; i < TITLE_ITEMS; i++) {
+        float y = 112.0f + i * 50.0f;
+        int sc = 3;
         if (i == menuSel) {
-            rect(18, y - 8, 262, 48, C(255, 255, 255));
-            draw_text(268 - text_w(items[i], sc), y, sc, items[i], C(220, 40, 40));
+            rect(14, y - 9, 266, 42, C(255, 255, 255));
+            draw_text(270 - text_w(items[i], sc), y, sc, items[i], C(220, 40, 40));
         } else {
-            draw_text(268 - text_w(items[i], sc), y, sc, items[i], C(255, 255, 255));
+            draw_text(270 - text_w(items[i], sc), y, sc, items[i], C(255, 255, 255));
         }
     }
     draw_text(380, 50, 6, "BOXING", C(255, 255, 255));
@@ -1955,6 +2629,7 @@ static void render_title(float t) {
     snprintf(buf, sizeof(buf), "X: ELEGIR   START: JUGADOR 2 (%s)", twoPlayer ? "SI" : "NO");
     draw_text_c(W * 0.5f, H - 32, 2, buf, C(255, 255, 255));
     if (msgT > 0) draw_text_c(W * 0.5f, H - 78, 2, "CONECTA OTRO CONTROL", C(255, 255, 120));
+    if (saveMsgT > 0) draw_text_c(W * 0.5f + 60, H - 106, 2, saveMsg, C(255, 255, 255));
     gsKit_queue_exec(gs);
 }
 
@@ -1980,7 +2655,6 @@ static void render_classes(void) {
         grad_rect(x, y, x + cw, y + ch, C(r, g, b), C(r / 2, g / 2, b / 2));
         char one[2] = {letters[c], 0};
         draw_text_c(x + cw * 0.5f, y + 10, 7, one, C((int)(255 * k), (int)(255 * k), (int)(255 * k)));
-        // silueta
         rect(x + cw * 0.5f - 12, y + 76, 24, 24, C((int)(235 * k), (int)(205 * k), (int)(175 * k)));
         rect(x + cw * 0.5f - 22, y + 102, 44, 50, C((int)(240 * k), (int)(240 * k), (int)(240 * k)));
         char buf[32];
@@ -2006,20 +2680,22 @@ static void render_tutorial(void) {
     full_view();
     float W = (float)gs->Width, H = (float)gs->Height;
     grad_rect(0, 0, W, H, C(30, 30, 60), C(10, 10, 25));
-    draw_text_c(W * 0.5f, 22, 5, "CONTROLES", C(255, 200, 80));
+    draw_text_c(W * 0.5f, 18, 5, "CONTROLES", C(255, 200, 80));
     static const char *lines[] = {
-        "STICK / CRUCETA: MOVER",
+        "STICK / CRUCETA: MOVER   R1: GUARDIA",
         "CUADRADO: JAB   TRIANGULO: UPPERCUT",
         "X: PATADA FRONTAL   CIRCULO: ESQUIVA LATERAL",
-        "R1 (MANTENER): GUARDIA",
         "L1 / L2 / R2 + BOTON: HABILIDADES AVANZADAS",
         "CADA HABILIDAD SE DESBLOQUEA POR NIVEL",
         "LOBBY: X EN LAS ZONAS - R1/L1 GIRA CAMARA",
+        "TRIANGULO: PERFIL   CUADRADO: AJUSTES",
+        "1V1, 2V2 Y ENTRENAMIENTO EN EL LOBBY",
         "GANA 300 B$ POR CADA VICTORIA",
-        "START: JUGADOR 2   SELECT: SALIR"};
+        "START: JUGADOR 2   SELECT: SALIR",
+        "PROGRESO: GUARDAR EN EL MENU O EN EL BANCO"};
     for (unsigned i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
-        draw_text(40, 90.0f + i * 30.0f, 2, lines[i], C(235, 235, 235));
-    draw_text_c(W * 0.5f, H - 36, 2, "X: VOLVER", C(255, 255, 255));
+        draw_text(36, 76.0f + i * 28.0f, 2, lines[i], C(235, 235, 235));
+    draw_text_c(W * 0.5f, H - 34, 2, "X: VOLVER", C(255, 255, 255));
     gsKit_queue_exec(gs);
 }
 
@@ -2034,6 +2710,16 @@ static void show_status(const char *a, const char *b) {
 }
 
 // ================================================================ main
+static void go_title(void) {
+    mode = M_TITLE;
+    title_scene_init();
+}
+
+static void leave_fight(void) {
+    if (practice && practiceFrom != M_LOBBY) go_title();
+    else enter_lobby(0);
+}
+
 int main(void) {
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC, D_CTRL_STD_OFF,
                 D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
@@ -2049,6 +2735,7 @@ int main(void) {
     srand(1234);
     show_status("BOXING PS2", "INICIANDO...");
     pad_setup();
+    mc_setup();
 
     // El audio esta desactivado por defecto (todavia en pruebas).
     // Para probarlo: mantener L2 al iniciar (modo BIOS) o R1 (modo ALT).
@@ -2077,6 +2764,7 @@ int main(void) {
 
     profile_init(&PF[0]);
     profile_init(&PF[1]);
+    if (load_game()) set_save_msg("PROGRESO CARGADO");
     twoPlayer = 0;
     mode = M_TITLE;
     menuSel = 0;
@@ -2106,12 +2794,14 @@ int main(void) {
         }
         if (msgT > 0) msgT -= dt;
         if (classMsgT > 0) classMsgT -= dt;
+        if (saveMsgT > 0) saveMsgT -= dt;
         t += dt;
 
         u32 anyPressed = pressed[0] | pressed[1];
         if (anyPressed & PAD_START) {
             if (mode == M_FIGHT) {
-                if (state == ST_MATCHEND) enter_lobby(0);
+                if (practice) dummyAttacks = !dummyAttacks;
+                else if (state == ST_MATCHEND) enter_lobby(0);
             } else if (mode != M_TUTORIAL) {
                 if (twoPlayer) {
                     twoPlayer = 0;
@@ -2130,20 +2820,24 @@ int main(void) {
         }
         if (twoPlayer && !p[1].connected) {
             twoPlayer = 0;
-            if (mode == M_FIGHT) enter_lobby(0);
+            if (mode == M_FIGHT && !practice) enter_lobby(0);
         }
         if (pressed[0] & PAD_SELECT) {
-            if (mode == M_FIGHT) enter_lobby(0);
+            if (mode == M_FIGHT) leave_fight();
             else if (mode == M_LOBBY) mode = M_CLASSES;
-            else if (mode == M_CLASSES) mode = M_TITLE;
+            else if (mode == M_CLASSES) go_title();
         }
 
         switch (mode) {
         case M_TITLE:
-            if (navy[0]) menuSel = (menuSel + 1) % 2;
+            if (navy[0] > 0) menuSel = (menuSel + TITLE_ITEMS - 1) % TITLE_ITEMS;
+            if (navy[0] < 0) menuSel = (menuSel + 1) % TITLE_ITEMS;
             if (pressed[0] & PAD_CROSS) {
                 if (menuSel == 0) mode = M_CLASSES;
-                else mode = M_TUTORIAL;
+                else if (menuSel == 1) start_match(2, M_TITLE);
+                else if (menuSel == 2) mode = M_TUTORIAL;
+                else if (menuSel == 3) set_save_msg(save_game() ? "PROGRESO GUARDADO" : "NO SE PUDO GUARDAR");
+                else if (menuSel == 4) set_save_msg(load_game() ? "PROGRESO CARGADO" : "NO HAY PARTIDA GUARDADA");
             }
             break;
         case M_CLASSES:
@@ -2156,10 +2850,10 @@ int main(void) {
                     classMsgT = 2.0f;
                 }
             }
-            if (pressed[0] & PAD_CIRCLE) mode = M_TITLE;
+            if (pressed[0] & PAD_CIRCLE) go_title();
             break;
         case M_TUTORIAL:
-            if (pressed[0] & (PAD_CROSS | PAD_CIRCLE)) mode = M_TITLE;
+            if (pressed[0] & (PAD_CROSS | PAD_CIRCLE)) go_title();
             break;
         case M_LOBBY:
             lobby_update(dt, t, p, pressed, navy);
@@ -2182,7 +2876,7 @@ int main(void) {
             render_classes();
         } else if (mode == M_TUTORIAL) {
             render_tutorial();
-        } else if (twoPlayer) {
+        } else if (twoPlayer && !practice) {
             render_view(0, 0, 0, W / 2 - 2, H);
             render_view(1, W / 2 + 2, 0, W / 2 - 2, H);
             gsKit_set_scissor(gs, scissor_bits(0, W - 1, 0, H - 1));
