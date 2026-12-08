@@ -18,7 +18,7 @@
 #include <audsrv.h>
 
 #define PI 3.14159265f
-#define MAX_ITEMS 2048
+#define MAX_ITEMS 3072
 #define RING_HALF 6.0f
 #define RATE 22050
 #define ROUND_TIME 60.0f
@@ -295,16 +295,21 @@ static void wall_quad(float x0, float z0, float x1, float z1, float y0, float y1
     push_quad(v3(x0, y0, z0), v3(x1, y0, z1), v3(x1, y1, z1), v3(x0, y1, z0), r, g, b, 1.0f, layer);
 }
 
+static Item *order[MAX_ITEMS];
+static int g_maxItems = 0;
+
 static int cmp_depth(const void *a, const void *b) {
-    const Item *ia = (const Item *)a, *ib = (const Item *)b;
+    const Item *ia = *(Item *const *)a, *ib = *(Item *const *)b;
     if (ia->layer != ib->layer) return ib->layer - ia->layer;
     return (ia->depth < ib->depth) - (ia->depth > ib->depth);
 }
 
 static void flush_items(void) {
-    qsort(items, nitems, sizeof(Item), cmp_depth);
+    if (nitems > g_maxItems) g_maxItems = nitems;
+    for (int i = 0; i < nitems; i++) order[i] = &items[i];
+    qsort(order, nitems, sizeof(Item *), cmp_depth);
     for (int i = 0; i < nitems; i++) {
-        Item *it = &items[i];
+        Item *it = order[i];
         if (it->type == 0) {
             for (int k = 1; k + 1 < it->n; k++) {
                 gsKit_prim_triangle_gouraud(gs, it->x[0], it->y[0], it->x[k], it->y[k],
@@ -771,6 +776,8 @@ typedef struct {
     float bob;
     float aiT, aiGuardT, strafeT, strafeDir;
     int aiSeen;
+    int aiMode;           // 0 presionar, 1 retroceder, 2 izquierda, 3 derecha
+    float aiModeT;
     int wins;
     int celeb;
     float celebT;
@@ -793,6 +800,7 @@ typedef struct {
 } Input;
 
 enum { M_TITLE, M_CLASSES, M_TUTORIAL, M_LOBBY, M_FIGHT };
+static int twoPlayer;
 enum { ST_COUNT, ST_FIGHT, ST_RNDEND, ST_MATCHEND };
 static int mode, curClass;
 
@@ -1024,6 +1032,136 @@ static void chevron(float cx, float z, float r, float g, float b) {
               v3(cx + 1.2f, 0.03f, z - 1.4f), v3(cx, 0.03f, z - 0.4f), r, g, b, 1.0f, LY_CHEV);
 }
 
+// ================================================================ tablas de clasificacion
+typedef struct { const char *name; int val; int human; } LbEntry;
+static const char *LB_NAMES[9] = {"KOSMO", "LUNA", "RAYO", "DELTA", "VIPER", "NOVA", "BRISA", "TURBO", "ZETA"};
+static const int LB_VAL[3][9] = {
+    {72, 64, 57, 49, 41, 33, 25, 17, 9},                              // nivel
+    {240, 185, 150, 120, 90, 62, 35, 18, 6},                          // victorias
+    {52000, 38000, 27000, 19000, 12000, 7000, 3500, 1500, 400}};      // B$
+static const char *LB_TITLE[3] = {"TOP NIVEL", "TOP VICTORIAS", "TOP B$"};
+
+static int lb_human_value(int which, const Profile *p) {
+    if (which == 0) return p->level;
+    if (which == 1) return p->won;
+    return p->money + p->bank;
+}
+
+// arma la lista ordenada (rivales ficticios + jugadores reales)
+static int lb_build(int which, LbEntry *out) {
+    int n = 0;
+    for (int i = 0; i < 9; i++) {
+        out[n].name = LB_NAMES[(i + which * 3) % 9];
+        out[n].val = LB_VAL[which][i];
+        out[n].human = 0;
+        n++;
+    }
+    out[n].name = "J1"; out[n].val = lb_human_value(which, &PF[0]); out[n].human = 1; n++;
+    if (twoPlayer || PF[1].won + PF[1].lost > 0 || PF[1].level > 1) {
+        out[n].name = "J2"; out[n].val = lb_human_value(which, &PF[1]); out[n].human = 2; n++;
+    }
+    for (int i = 1; i < n; i++) {           // orden descendente (los humanos ganan los empates)
+        LbEntry k = out[i];
+        int j = i - 1;
+        while (j >= 0 && (out[j].val < k.val || (out[j].val == k.val && k.human && !out[j].human))) {
+            out[j + 1] = out[j];
+            j--;
+        }
+        out[j + 1] = k;
+    }
+    return n;
+}
+
+static V3 vadd(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+static V3 vmul(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
+
+static float world_text_w(const char *s, float px) { return (float)strlen(s) * 4.0f * px - px; }
+
+// texto en un plano del mundo: o = esquina superior izquierda, ax = direccion de lectura
+static void world_text(V3 o, V3 ax, float px, const char *s, float r, float g, float b) {
+    V3 down = v3(0, -px, 0);
+    float cx = 0.0f;
+    for (const char *p = s; *p; p++) {
+        const char *gl = glyph_for(*p);
+        if (gl) {
+            for (int row = 0; row < 5; row++) {
+                int c = 0;
+                while (c < 3) {
+                    if (gl[row * 3 + c] == '1') {
+                        int s0 = c;
+                        while (c < 3 && gl[row * 3 + c] == '1') c++;
+                        V3 a = vadd(o, vadd(vmul(ax, cx + s0 * px), vmul(down, (float)row)));
+                        V3 bq = vadd(a, vmul(ax, (c - s0) * px));
+                        push_quad(a, bq, vadd(bq, down), vadd(a, down), r, g, b, 1.0f, LY_OBJ);
+                    } else {
+                        c++;
+                    }
+                }
+            }
+        }
+        cx += 4.0f * px;
+    }
+}
+
+// dibuja una tabla sobre un tablero; center = centro del tablero en el plano del texto,
+// ax = direccion de lectura, n = hacia donde mira el tablero
+static void draw_board(V3 center, V3 ax, V3 n, float W, float Ht, int which,
+                       float tr, float tg, float tb) {
+    V3 toCam = sub(camPos, center);
+    if (dot(n, toCam) < 0.5f) return;
+    float dist = sqrtf(dot(toCam, toCam));
+    if (dist > 20.0f) return;
+    int rows = 5;
+    float rp = Ht / (float)(rows + 2);
+    float px = rp * 0.14f;
+    float left = -W * 0.5f + W * 0.06f;
+    float right = W * 0.5f - W * 0.06f;
+    V3 top = vadd(center, v3(0, Ht * 0.5f - rp * 0.45f, 0));
+
+    // titulo centrado
+    const char *title = LB_TITLE[which];
+    float tw = world_text_w(title, px * 1.25f);
+    world_text(vadd(top, vmul(ax, -tw * 0.5f)), ax, px * 1.25f, title, tr, tg, tb);
+
+    LbEntry e[12];
+    int n_e = lb_build(which, e);
+    int pick[5];
+    for (int i = 0; i < rows; i++) pick[i] = i;
+    for (int h = 1; h <= 2; h++) {                     // asegura que los jugadores salgan en la tabla
+        int idx = -1;
+        for (int i = 0; i < n_e; i++) if (e[i].human == h) idx = i;
+        if (idx >= rows) pick[rows - h] = idx;
+    }
+    for (int i = 0; i < rows && i < n_e; i++) {
+        const LbEntry *en = &e[pick[i]];
+        char l[24], rr[16];
+        snprintf(l, sizeof(l), "%d %s", pick[i] + 1, en->name);
+        snprintf(rr, sizeof(rr), "%d", en->val);
+        float yy = Ht * 0.5f - rp * (1.55f + i);
+        V3 rowTop = vadd(center, v3(0, yy, 0));
+        float r = 235, g = 235, b = 235;
+        if (en->human) { r = 120; g = 255; b = 140; }
+        world_text(vadd(rowTop, vmul(ax, left)), ax, px, l, r, g, b);
+        float vw = world_text_w(rr, px);
+        world_text(vadd(rowTop, vmul(ax, right - vw)), ax, px, rr, 255, 215, 60);
+    }
+}
+
+static void draw_leaderboards(int style) {
+    boxLayer = LY_OBJ;
+    if (TH[curClass].wallH > 3.0f) {
+        float cy = 3.2f, Ht = 4.4f, W = 5.6f;
+        draw_board(v3(-19.08f, cy, 14.0f), v3(0, 0, 1), v3(1, 0, 0), W, Ht, 0, 255, 120, 120);
+        draw_board(v3(19.08f, cy, 14.0f), v3(0, 0, -1), v3(-1, 0, 0), W, Ht, 1, 120, 170, 255);
+        draw_board(v3(8.0f, cy, -19.08f), v3(-1, 0, 0), v3(0, 0, 1), W, Ht, 2, 120, 255, 150);
+    } else {
+        float cy = 1.6f, Ht = 2.0f, W = 5.6f;
+        draw_board(v3(-19.08f, cy, 14.0f), v3(0, 0, 1), v3(1, 0, 0), W, Ht, 0, 255, 120, 220);
+        draw_board(v3(19.08f, cy, 14.0f), v3(0, 0, -1), v3(-1, 0, 0), W, Ht, 1, 120, 240, 255);
+    }
+    (void)style;
+}
+
 static void draw_lobby(int cls) {
     const Theme *T = &TH[cls];
     float cr = (float)T->acc[0], cg = (float)T->acc[1], cb = (float)T->acc[2];
@@ -1156,13 +1294,16 @@ static void draw_lobby(int cls) {
         add_box(19.5f, 3.2f, 14.0f, 0.3f, 2.6f, 3.2f, 0.0f, 20, 50, 120);
         add_box(8.0f, 3.2f, -19.5f, 3.2f, 2.6f, 0.3f, 0.0f, 20, 110, 50);
         boxLayer = LY_DECOR;
-        add_box(-19.2f, 3.2f, 14.0f, 0.1f, 2.2f, 2.8f, 0.0f, 240, 240, 240);
-        add_box(19.2f, 3.2f, 14.0f, 0.1f, 2.2f, 2.8f, 0.0f, 240, 240, 240);
-        add_box(8.0f, 3.2f, -19.2f, 2.8f, 2.2f, 0.1f, 0.0f, 240, 240, 240);
+        add_box(-19.2f, 3.2f, 14.0f, 0.1f, 2.2f, 2.8f, 0.0f, 14, 16, 28);
+        add_box(19.2f, 3.2f, 14.0f, 0.1f, 2.2f, 2.8f, 0.0f, 14, 16, 28);
+        add_box(8.0f, 3.2f, -19.2f, 2.8f, 2.2f, 0.1f, 0.0f, 14, 16, 28);
     } else {
         boxLayer = LY_FURN;
-        add_box(-18.0f, 1.6f, 14.0f, 0.2f, 1.2f, 3.0f, 0.0f, 230, 60, 200);
-        add_box(18.0f, 1.6f, 14.0f, 0.2f, 1.2f, 3.0f, 0.0f, 60, 230, 255);
+        add_box(-19.5f, 1.6f, 14.0f, 0.3f, 1.2f, 3.2f, 0.0f, 230, 60, 200);
+        add_box(19.5f, 1.6f, 14.0f, 0.3f, 1.2f, 3.2f, 0.0f, 60, 230, 255);
+        boxLayer = LY_DECOR;
+        add_box(-19.2f, 1.6f, 14.0f, 0.1f, 1.0f, 2.8f, 0.0f, 14, 16, 28);
+        add_box(19.2f, 1.6f, 14.0f, 0.1f, 1.0f, 2.8f, 0.0f, 14, 16, 28);
     }
 
     // tienda de guantes
@@ -1217,6 +1358,7 @@ static void draw_lobby(int cls) {
     add_box(-8.0f, H * 0.88f, 0.0f, 0.9f, 0.2f, 0.9f, 0.0f, cr, cg, cb);
     add_box(8.0f, H * 0.88f, 0.0f, 0.9f, 0.2f, 0.9f, 0.0f, cr, cg, cb);
     boxLayer = LY_OBJ;
+    draw_leaderboards(T->style);
 }
 
 // colisiones sencillas del lobby
@@ -1300,7 +1442,7 @@ static void pad_to_input(const PadState *p, u32 pressed, Input *in) {
 }
 
 // ================================================================ estado general
-static int menuSel, classSel, twoPlayer;
+static int menuSel, classSel;
 static int state, roundNo, matchOver, matchWinner, roundWinner, koEnd;
 static float stT, roundTime, fightMsgT, msgT;
 static int rewMoney[2], rewXP[2], rewLevel[2], rewStat[2][4];
@@ -1762,15 +1904,49 @@ static void ai_think(int idx, Input *in, float dt) {
                      a->en >= SK[SK_SDODGE].cost) {
                 in->skill = SK_SDODGE;
                 in->mx = (rand() & 1) ? 1.0f : -1.0f;
+            } else if (r < c->aiGuard + c->aiDodge + 0.25f) {
+                // paso rapido hacia atras al ver venir el golpe
+                a->aiMode = 1;
+                a->aiModeT = 0.5f;
             }
         }
     } else {
         a->aiSeen = 0;
     }
     in->guard = a->aiGuardT > 0;
-    if (dist > 1.9f) { in->my = 1.0f; in->mx = a->strafeDir * 0.25f; }
-    else if (dist < 1.4f) { in->my = -0.7f; }
-    else { in->mx = a->strafeDir * 0.6f; }
+
+    // cambia de tactica cada poco: presionar, retroceder o moverse a un lado
+    a->aiModeT -= dt;
+    if (a->aiModeT <= 0) {
+        int pw = 30 + (int)((1.2f - c->aiDelay) * 25.0f);   // clases altas presionan mas
+        int r = rand() % (pw + 60);
+        if (r < pw) a->aiMode = 0;
+        else if (r < pw + 20) a->aiMode = 1;
+        else if (r < pw + 40) a->aiMode = 2;
+        else a->aiMode = 3;
+        a->aiModeT = 0.5f + (rand() % 100) / 100.0f;
+    }
+    if (a->aiMode == 1 && (fabsf(a->x) > 4.4f || fabsf(a->z) > 4.4f)) {
+        a->aiMode = (rand() & 1) ? 2 : 3;      // contra las cuerdas: se mueve de lado
+        a->aiModeT = 0.6f;
+    }
+    switch (a->aiMode) {
+    case 1:
+        in->my = dist < 4.5f ? -1.0f : 0.0f;
+        in->mx = a->strafeDir * 0.3f;
+        break;
+    case 2:
+    case 3: {
+        float s = a->aiMode == 2 ? -1.0f : 1.0f;
+        in->mx = s;
+        in->my = dist < 2.2f ? -0.35f : (dist > 3.5f ? 0.5f : 0.0f);
+        break; }
+    default:
+        if (dist > 1.9f) { in->my = 1.0f; in->mx = a->strafeDir * 0.25f; }
+        else if (dist < 1.4f) { in->my = -0.7f; }
+        else { in->mx = a->strafeDir * 0.6f; }
+        break;
+    }
 
     if (in->skill < 0 && !in->guard && a->aiT <= 0 && a->atk < 0 && a->cool <= 0) {
         static const int cand[] = {SK_JAB, SK_UPPER, SK_FKICK, SK_SPAM, SK_OVER, SK_DKICK,
@@ -1786,6 +1962,10 @@ static void ai_think(int idx, Input *in, float dt) {
         if (n > 0) {
             in->skill = ok[rand() % n];
             a->aiT = c->aiDelay * (0.6f + (rand() % 100) / 100.0f);
+            if (rand() % 100 < 35) {            // despues de atacar a veces se aleja
+                a->aiMode = 1;
+                a->aiModeT = 0.6f + (rand() % 60) / 100.0f;
+            }
         }
     }
 }
