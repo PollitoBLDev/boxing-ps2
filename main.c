@@ -8,6 +8,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <sys/stat.h>
 #include <kernel.h>
 #include <sifrpc.h>
@@ -336,7 +337,7 @@ static int project_point(V3 p, float *sx, float *sy, float *dist) {
 }
 
 // ================================================================ audio
-enum { SFX_SWING, SFX_HIT, SFX_HEAVY, SFX_BLOCK, SFX_DODGE, SFX_BELL, SFX_COUNT };
+enum { SFX_SWING, SFX_HIT, SFX_HEAVY, SFX_BLOCK, SFX_DODGE, SFX_BELL, SFX_STEP, SFX_HURT, SFX_COUNT };
 static short *sfxData[SFX_COUNT];
 static int sfxLen[SFX_COUNT];
 
@@ -345,6 +346,7 @@ static Voice voices[8];
 
 static const short *musicData;
 static int musicLen, musicPos;
+static int musicEnabled = 0;     // la musica se activa mas adelante
 static int audio_ok = 0;
 static short mixbuf[512] __attribute__((aligned(16)));
 
@@ -382,6 +384,22 @@ static void make_sfx(int id, float dur) {
             lp += (frand() - lp) * 0.5f;
             v = lp * expf(-t * 10.0f) * 1.2f;
             break; }
+        case SFX_STEP: {
+            // pisada: golpe seco y grave con un poco de roce
+            float f = 95.0f * expf(-t * 40.0f) + 55.0f;
+            ph += 2 * PI * f / RATE;
+            lp += (frand() - lp) * 0.35f;
+            v = sinf(ph) * expf(-t * 45.0f) * 0.9f + lp * expf(-t * 60.0f) * 0.5f;
+            break; }
+        case SFX_HURT: {
+            // quejido: tono grave que baja, con vibrato y algo de ruido
+            float f = (230.0f - 330.0f * t) * (1.0f + 0.04f * sinf(t * 55.0f));
+            if (f < 90.0f) f = 90.0f;
+            ph += 2 * PI * f / RATE;
+            float saw = fmodf(ph / (2 * PI), 1.0f) * 2.0f - 1.0f;
+            lp += (saw - lp) * 0.25f;
+            v = lp * expf(-t * 7.0f) * 1.3f + frand() * expf(-t * 30.0f) * 0.15f;
+            break; }
         case SFX_BELL: {
             v = (sinf(2 * PI * 880.0f * t) + 0.6f * sinf(2 * PI * 1320.0f * t) +
                  0.4f * sinf(2 * PI * 1760.0f * t)) * expf(-t * 3.0f) * 0.4f;
@@ -401,6 +419,8 @@ static void sfx_init(void) {
     make_sfx(SFX_BLOCK, 0.15f);
     make_sfx(SFX_DODGE, 0.20f);
     make_sfx(SFX_BELL, 1.40f);
+    make_sfx(SFX_STEP, 0.09f);
+    make_sfx(SFX_HURT, 0.28f);
 }
 
 static void sfx_play(int id) {
@@ -412,7 +432,7 @@ static void sfx_play(int id) {
     voices[slot].d = sfxData[id];
     voices[slot].len = sfxLen[id];
     voices[slot].pos = 0;
-    voices[slot].vol = (id == SFX_SWING || id == SFX_DODGE) ? 150 : 256;
+    voices[slot].vol = (id == SFX_SWING || id == SFX_DODGE) ? 120 : (id == SFX_STEP ? 100 : (id == SFX_HURT ? 190 : 205));
 }
 
 // pista 0 = musica del menu y lobby, pista 1 = musica de pelea
@@ -454,7 +474,7 @@ static void music_select(int t) {
 static void mix_audio(short *out, int n) {
     for (int i = 0; i < n; i++) {
         int s = 0;
-        if (musicLen > 0) {
+        if (musicEnabled && musicLen > 0) {
             s += ((int)musicData[musicPos] * 100) >> 8;
             if (++musicPos >= musicLen) musicPos = 0;
         }
@@ -464,6 +484,9 @@ static void mix_audio(short *out, int n) {
                 if (++voices[v].pos >= voices[v].len) voices[v].d = NULL;
             }
         }
+        // limitador suave para que varios sonidos a la vez no distorsionen
+        if (s > 24000) s = 24000 + (s - 24000) / 4;
+        if (s < -24000) s = -24000 + (s + 24000) / 4;
         if (s > 32767) s = 32767;
         if (s < -32768) s = -32768;
         out[i] = (short)s;
@@ -506,7 +529,7 @@ static void audio_setup(void) {
     // audsrv_init() se queda esperando para siempre si no lo esta.
     static SifRpcClientData_t cd __attribute__((aligned(64)));
     int found = 0;
-    for (int i = 0; i < 240 && !found; i++) {
+    for (int i = 0; i < 120 && !found; i++) {
         memset(&cd, 0, sizeof(cd));
         if (SifBindRpc(&cd, AUDSRV_IRX, 0) >= 0 && cd.server != 0) found = 1;
         else gsKit_vsync_wait();
@@ -782,6 +805,7 @@ typedef struct {
     int celeb;
     float celebT;
     float walk, moveAmt;   // animacion de pies/brazos al caminar
+    int stepPhase;         // para el sonido de las pisadas
 } Fighter;
 
 typedef struct {
@@ -801,6 +825,7 @@ typedef struct {
 
 enum { M_TITLE, M_CLASSES, M_TUTORIAL, M_LOBBY, M_FIGHT };
 static int twoPlayer;
+static int audioMode = 2;     // 0 sin audio, 1 modo BIOS, 2 modo ALT (se guarda en la partida)
 enum { ST_COUNT, ST_FIGHT, ST_RNDEND, ST_MATCHEND };
 static int mode, curClass;
 
@@ -1514,7 +1539,7 @@ static void set_msg(int i, const char *s, float t) {
 #define SAVE_FILE "mc0:BOXINGPS2/SAVE.DAT"
 #endif
 
-typedef struct { char magic[4]; int version; Profile pf[2]; } SaveData;
+typedef struct { char magic[4]; int version; Profile pf[2]; int audio; int reserved[3]; } SaveData;
 
 static void mc_setup(void) {
     int a = SifLoadModule("rom0:MCMAN", 0, NULL);
@@ -1555,9 +1580,10 @@ static int save_game(void) {
     SaveData sd;
     memset(&sd, 0, sizeof(sd));
     memcpy(sd.magic, "BXPS", 4);
-    sd.version = 1;
+    sd.version = 2;
     sd.pf[0] = PF[0];
     sd.pf[1] = PF[1];
+    sd.audio = audioMode;
     size_t n = fwrite(&sd, sizeof(sd), 1, f);
     fclose(f);
     return n == 1;
@@ -1568,13 +1594,16 @@ static int load_game(void) {
     FILE *f = fopen(SAVE_FILE, "rb");
     if (!f) return 0;
     SaveData sd;
-    size_t n = fread(&sd, sizeof(sd), 1, f);
+    memset(&sd, 0, sizeof(sd));
+    size_t n = fread(&sd, 1, sizeof(sd), f);
     fclose(f);
-    if (n != 1 || memcmp(sd.magic, "BXPS", 4) != 0 || sd.version != 1) return 0;
+    size_t need = offsetof(SaveData, audio);       // partida de la version 1: sin ajuste de audio
+    if (n < need || memcmp(sd.magic, "BXPS", 4) != 0 || sd.version < 1) return 0;
     PF[0] = sd.pf[0];
     PF[1] = sd.pf[1];
     sanitize_profile(&PF[0]);
     sanitize_profile(&PF[1]);
+    if (sd.version >= 2 && n >= sizeof(sd) && sd.audio >= 0 && sd.audio <= 2) audioMode = sd.audio;
     return 1;
 }
 
@@ -1724,6 +1753,7 @@ static void resolve_hit(int a, int s, int hitNo) {
         o->atk = -1;
         o->cool = 0.2f;
         sfx_play(SFX_HEAVY);
+        if (a == 0 || (a == 1 && twoPlayer)) sfx_play(SFX_HURT);
         return;
     }
 
@@ -1740,6 +1770,7 @@ static void resolve_hit(int a, int s, int hitNo) {
     } else {
         int heavy = (sk->flags & FL_LAUNCH) != 0;
         sfx_play(heavy ? SFX_HEAVY : SFX_HIT);
+        if (ti == 0 || (ti == 1 && twoPlayer)) sfx_play(SFX_HURT);
         o->flash = 0.15f;
         if ((sk->flags & FL_STUN) && last) {
             o->stun = heavy ? 0.5f : 0.28f;
@@ -2248,6 +2279,11 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
         if (ml > 0.1f) f->yaw = atan2f(mx, mz);
         f->moveAmt = ml;
         f->walk += dt * 12.0f * ml;
+        {
+            int ph = sinf(f->walk) > 0.0f;
+            if (ml > 0.3f && ph != f->stepPhase) sfx_play(SFX_STEP);
+            f->stepPhase = ph;
+        }
         f->bob = sinf(t * (ml > 0.1f ? 12.0f : 3.0f)) * (ml > 0.1f ? 0.03f : 0.015f);
         lobby_collide(f);
 
@@ -2804,7 +2840,9 @@ static void title_scene_init(void) {
     CFG[1].body = 1;
 }
 
-#define TITLE_ITEMS 5
+#define TITLE_ITEMS 6
+static const char *AUDIO_LABEL[3] = {"AUDIO: NO", "AUDIO: BIOS", "AUDIO: ALT"};
+
 static void render_title(float t) {
     full_view();
     float W = (float)gs->Width, H = (float)gs->Height;
@@ -2822,13 +2860,14 @@ static void render_title(float t) {
     u64 cTop = C(235, 60, 50), cBot = C(255, 150, 40);
     gsKit_prim_triangle_gouraud(gs, 0, 0, 340, 0, 290, H, 1, cTop, cTop, cBot);
     gsKit_prim_triangle_gouraud(gs, 0, 0, 290, H, 0, H, 1, cTop, cBot, cBot);
-    draw_text(24, 36, 5, "GAME MENU", C(255, 255, 255));
-    static const char *items[TITLE_ITEMS] = {"CLASSES", "ENTRENAMIENTO", "TUTORIAL", "GUARDAR", "CARGAR"};
+    draw_text(24, 30, 5, "GAME MENU", C(255, 255, 255));
+    const char *items[TITLE_ITEMS] = {"CLASSES", "ENTRENAMIENTO", "TUTORIAL", "GUARDAR", "CARGAR",
+                                      AUDIO_LABEL[audioMode % 3]};
     for (int i = 0; i < TITLE_ITEMS; i++) {
-        float y = 112.0f + i * 50.0f;
+        float y = 94.0f + i * 44.0f;
         int sc = 3;
         if (i == menuSel) {
-            rect(14, y - 9, 266, 42, C(255, 255, 255));
+            rect(14, y - 7, 266, 38, C(255, 255, 255));
             draw_text(270 - text_w(items[i], sc), y, sc, items[i], C(220, 40, 40));
         } else {
             draw_text(270 - text_w(items[i], sc), y, sc, items[i], C(255, 255, 255));
@@ -2948,24 +2987,28 @@ int main(void) {
     show_status("BOXING LEAGUE", "INICIANDO...");
     pad_setup();
     mc_setup();
+    profile_init(&PF[0]);
+    profile_init(&PF[1]);
+    int loaded = load_game();      // la partida guardada tambien recuerda el modo de audio
 
-    // El audio esta desactivado por defecto (todavia en pruebas).
-    // Para probarlo: mantener L2 al iniciar (modo BIOS) o R1 (modo ALT).
-    int skipAudio = 1;
+    // Audio: se usa el modo guardado (por defecto ALT). Se puede forzar al iniciar:
+    // L1 = sin audio, L2 = modo BIOS, R1 = modo ALT.
+    int amode = audioMode;
     for (int i = 0; i < 60; i++) {
         PadState pp;
         pad_read(0, &pp);
-        if (pp.btn & PAD_R1) { useFreesd = 1; skipAudio = 0; }
-        if (pp.btn & PAD_L2) { useFreesd = 0; skipAudio = 0; }
-        if (i % 20 == 0) show_status("BOXING LEAGUE", "AUDIO DE PRUEBA: L2 O R1");
+        if (pp.btn & PAD_L1) amode = 0;
+        if (pp.btn & PAD_L2) amode = 1;
+        if (pp.btn & PAD_R1) amode = 2;
+        if (i % 20 == 0) show_status("BOXING LEAGUE", "L1 SIN AUDIO  L2 BIOS  R1 ALT");
         else gsKit_sync_flip(gs);
     }
-    if (!skipAudio) {
+    if (amode > 0) {
+        useFreesd = (amode == 2);
         show_status("CARGANDO AUDIO", "ESPERA UNOS SEGUNDOS");
         audio_setup();
         if (audio_ok) {
             sfx_init();
-            music_init();
         } else {
             for (int i = 0; i < 3; i++) {
                 show_status("SIN AUDIO", audio_msg);
@@ -2973,10 +3016,7 @@ int main(void) {
             }
         }
     }
-
-    profile_init(&PF[0]);
-    profile_init(&PF[1]);
-    if (load_game()) set_save_msg("PROGRESO CARGADO");
+    if (loaded) set_save_msg("PROGRESO CARGADO");
     twoPlayer = 0;
     mode = M_TITLE;
     menuSel = 0;
@@ -3050,6 +3090,11 @@ int main(void) {
                 else if (menuSel == 2) mode = M_TUTORIAL;
                 else if (menuSel == 3) set_save_msg(save_game() ? "PROGRESO GUARDADO" : "NO SE PUDO GUARDAR");
                 else if (menuSel == 4) set_save_msg(load_game() ? "PROGRESO CARGADO" : "NO HAY PARTIDA GUARDADA");
+                else if (menuSel == 5) {
+                    audioMode = (audioMode + 2) % 3;     // 2 ALT -> 1 BIOS -> 0 NO -> 2 ALT
+                    save_game();
+                    set_save_msg("REINICIA EL JUEGO PARA APLICAR");
+                }
             }
             break;
         case M_CLASSES:
