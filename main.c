@@ -829,15 +829,22 @@ static int audioMode = 2;     // 0 sin audio, 1 modo BIOS, 2 modo ALT (se guarda
 enum { ST_COUNT, ST_FIGHT, ST_RNDEND, ST_MATCHEND };
 static int mode, curClass;
 
-#define MAXF 4
+#define MAXF 6
 static Fighter F[MAXF];
 static FCfg CFG[MAXF];
 static float dealtTotal[MAXF];
 static int nF = 2;            // luchadores en la pelea (2 = 1v1, 4 = 2v2)
-static int teamOf[MAXF] = {0, 1, 0, 1};
+static int teamOf[MAXF] = {0, 1, 0, 1, 0, 1};
 static int tgt[MAXF];         // a quien ataca cada luchador (el enemigo mas cercano)
 static int teamWins[2];
 static int practice = 0;      // modo entrenamiento
+static int royale = 0;        // modo royale: 6 luchadores, todos contra todos
+static int placeOf[MAXF];     // puesto final de cada luchador en el royale
+static int deadFlag[MAXF];
+static int aliveCount;
+static char fname[MAXF][12];  // nombres que se muestran en la pelea
+static int rewPlace[2];
+#define ROYALE_TIME 90.0f
 static int dummyAttacks = 0;
 static int practiceFrom = 0;
 static float lastDmg = 0, lastDmgT = 0;
@@ -872,9 +879,7 @@ static void draw_arm(const BodyDef *bd, float bx, float bz, float yaw, int right
             (float)gr, (float)gg, (float)gb);
 }
 
-static void draw_boxer(int idx, float tr, float tg, float tb) {
-    const Fighter *b = &F[idx];
-    const FCfg *c = &CFG[idx];
+static void draw_boxer_p(const Fighter *b, const FCfg *c, float tr, float tg, float tb) {
     const BodyDef *bd = &BD[c->body & 1];
     float skr = 235, skg = 205, skb = 175;
     if (b->flash > 0.0f) { tr = tg = tb = 255; skr = skg = skb = 255; }
@@ -976,6 +981,10 @@ static void draw_boxer(int idx, float tr, float tg, float tb) {
     }
 }
 
+static void draw_boxer(int idx, float tr, float tg, float tb) {
+    draw_boxer_p(&F[idx], &CFG[idx], tr, tg, tb);
+}
+
 // ---- temas visuales de cada clase (C: sala blanca, B: azotea nocturna neon,
 //      A: arena industrial roja, S: palacio dorado)
 typedef struct {
@@ -1037,14 +1046,15 @@ static void draw_ring(int cls) {
 
 // ================================================================ lobby (mapa de clase)
 typedef struct { float x, z, r; int kind; const char *label; } Zone;
-enum { Z_GLOVES, Z_ANIMS, Z_BANK, Z_TRAIN, Z_FIGHT, Z_2V2, Z_COUNT };
+enum { Z_GLOVES, Z_ANIMS, Z_BANK, Z_TRAIN, Z_FIGHT, Z_2V2, Z_ROYALE, Z_COUNT };
 static const Zone ZN[Z_COUNT] = {
     {-12.0f,   6.0f, 3.4f, Z_GLOVES, "TIENDA DE GUANTES"},
     { 12.0f,   6.0f, 3.4f, Z_ANIMS,  "ANIMACIONES"},
     {-12.0f,  -9.0f, 3.4f, Z_BANK,   "BANCO"},
     { 12.0f,  -9.0f, 3.4f, Z_TRAIN,  "ENTRENAMIENTO"},
     { -5.5f,  15.5f, 3.2f, Z_FIGHT,  "1V1"},
-    {  5.5f,  15.5f, 3.2f, Z_2V2,    "2V2"}};
+    {  5.5f,  15.5f, 3.2f, Z_2V2,    "2V2"},
+    {  0.0f,  -4.0f, 3.2f, Z_ROYALE, "ROYALE"}};
 
 static void stripe(float x0, float z0, float x1, float z1, float r, float g, float b, float sh) {
     floor_quad(x0, z0, x1, z1, 0.02f, r, g, b, sh, LY_STRIPE);
@@ -1406,6 +1416,127 @@ static void lobby_collide(Fighter *f) {
     }
 }
 
+
+// ================================================================ jugadores NPC del lobby
+#define N_NPC 7
+typedef struct {
+    Fighter f;
+    FCfg cfg;
+    float tx, tz;       // destino
+    float wait;         // tiempo de espera en el destino
+    int mode;           // 0 caminando, 1 parado, 2 entrenando, 3 bailando
+    int role;           // 0 entrenador (siempre junto al maniqui), 1 libre
+    float punchT;       // pausa entre golpes de practica
+    float shirt[3];
+    const char *name;
+    float faceYaw;      // hacia donde mira al llegar
+} Npc;
+static Npc npcs[N_NPC];
+
+static float rnd01(void) { return (rand() % 1000) / 1000.0f; }
+
+static void npc_pick_target(Npc *n) {
+    if (n->role == 0) { n->tx = 14.9f + rnd01() * 0.4f; n->tz = -9.0f + (rnd01() - 0.5f) * 0.6f; return; }
+    int r = rand() % 100;
+    if (r < 55) {
+        int z = rand() % Z_COUNT;
+        n->tx = ZN[z].x + (rnd01() - 0.5f) * 2.4f;
+        n->tz = ZN[z].z + (rnd01() - 0.5f) * 2.4f;
+        if (ZN[z].kind == Z_TRAIN) { n->tx = 13.5f; n->tz = -9.0f + (rnd01() - 0.5f) * 3.0f; }
+    } else {
+        n->tx = (rnd01() - 0.5f) * 28.0f;
+        n->tz = (rnd01() - 0.5f) * 28.0f;
+    }
+    n->tx = clampf(n->tx, -16.0f, 16.0f);
+    n->tz = clampf(n->tz, -16.0f, 16.0f);
+}
+
+static void npc_init(void) {
+    static const float PAL[N_NPC][3] = {
+        {200, 60, 60}, {60, 150, 220}, {90, 190, 100}, {230, 170, 50}, {170, 90, 210}, {70, 200, 190}, {235, 120, 160}};
+    for (int i = 0; i < N_NPC; i++) {
+        Npc *n = &npcs[i];
+        memset(n, 0, sizeof(*n));
+        n->f.atk = -1;
+        n->f.hp = n->f.hpMax = 100.0f;
+        n->f.x = (rnd01() - 0.5f) * 24.0f;
+        n->f.z = (rnd01() - 0.5f) * 24.0f;
+        n->f.yaw = rnd01() * 6.28f;
+        n->cfg.body = i & 1;
+        n->cfg.level = 20 + i * 8;
+        int g = (i * 5 + 3) % N_GLOVES;
+        n->cfg.gr = GL[g].r; n->cfg.gg = GL[g].g; n->cfg.gb = GL[g].b;
+        n->cfg.anim = 1 + (i % 4);
+        n->role = (i == 0) ? 0 : 1;
+        n->name = LB_NAMES[i % 9];
+        for (int k = 0; k < 3; k++) n->shirt[k] = PAL[i][k];
+        npc_pick_target(n);
+        n->mode = 0;
+        n->wait = 0;
+    }
+}
+
+static void npc_update(float dt, float t) {
+    for (int i = 0; i < N_NPC; i++) {
+        Npc *n = &npcs[i];
+        Fighter *f = &n->f;
+        float dx = n->tx - f->x, dz = n->tz - f->z;
+        float d = sqrtf(dx * dx + dz * dz);
+        if (f->celeb) f->celebT += dt;
+        if (f->atk >= 0) {
+            f->atkT -= dt;
+            if (f->atkT <= 0) f->atk = -1;
+        }
+        if (n->mode == 0) {                           // caminar al destino
+            if (d < 0.35f) {
+                n->mode = (n->role == 0) ? 2 : 1;
+                n->wait = 2.0f + rnd01() * 5.0f;
+                // al llegar mira hacia la zona mas cercana
+                if (n->tx < -10.0f) n->faceYaw = -PI * 0.5f;
+                else if (n->tx > 12.5f && n->tz < -4.0f) n->faceYaw = PI * 0.5f;
+                else if (n->tx > 10.0f) n->faceYaw = PI * 0.5f;
+                else n->faceYaw = (rand() & 1) ? 0.0f : PI;
+                if (n->role == 1 && (rand() % 100) < 25) { n->mode = 3; f->celeb = 1; f->celebT = 0; n->wait = 3.0f; }
+                f->moveAmt = 0;
+            } else {
+                float sp = 3.4f;
+                f->x += dx / d * sp * dt;
+                f->z += dz / d * sp * dt;
+                f->yaw = atan2f(dx, dz);
+                f->moveAmt = 1.0f;
+                f->walk += dt * 10.0f;
+                f->bob = sinf(t * 12.0f + i) * 0.03f;
+            }
+        } else {
+            f->moveAmt = 0;
+            f->bob = sinf(t * 3.0f + i) * 0.015f;
+            n->wait -= dt;
+            if (n->mode == 2) {                       // practica de golpes contra el maniqui
+                float ex = 16.5f - f->x, ez = -9.0f - f->z;
+                f->yaw = atan2f(ex, ez);
+                n->punchT -= dt;
+                if (n->punchT <= 0 && f->atk < 0) {
+                    static const int sk[4] = {SK_JAB, SK_UPPER, SK_FKICK, SK_JAB};
+                    int s = sk[rand() % 4];
+                    f->atk = s;
+                    f->atkT = SK[s].dur * 1.2f;
+                    f->rightHand = !f->rightHand;
+                    n->punchT = 0.5f + rnd01() * 0.9f;
+                }
+                if (n->wait <= 0) n->wait = 3.0f;     // el entrenador nunca se va
+            } else {
+                f->yaw = n->faceYaw;
+                if (n->wait <= 0) {
+                    f->celeb = 0;
+                    n->mode = 0;
+                    npc_pick_target(n);
+                }
+            }
+        }
+        lobby_collide(f);
+    }
+}
+
 // ================================================================ mando
 typedef struct { u32 btn; float lx, ly, rx; int connected; } PadState;
 static char padBuf[2][256] __attribute__((aligned(64)));
@@ -1640,7 +1771,12 @@ static void update_targets(void) {
 }
 
 static void reset_round(void) {
-    if (nF == 4) {
+    if (nF == 6) {                       // royale: en circulo, J1 abajo
+        for (int i = 0; i < 6; i++) {
+            float a = i * (2.0f * PI / 6.0f);
+            fighter_reset(i, sinf(a) * 4.0f, -cosf(a) * 4.0f);
+        }
+    } else if (nF == 4) {
         fighter_reset(0, -1.6f, -3.5f);
         fighter_reset(1, 1.6f, -3.5f);
         fighter_reset(2, -1.6f, 3.5f);
@@ -1665,17 +1801,22 @@ static void reset_match(void) {
     memset(matchDist, 0, sizeof(matchDist));
     memset(matchEnergy, 0, sizeof(matchEnergy));
     memset(matchSkills, 0, sizeof(matchSkills));
+    memset(placeOf, 0, sizeof(placeOf));
+    memset(deadFlag, 0, sizeof(deadFlag));
+    aliveCount = nF;
     reset_round();
 }
 
-// kind: 0 = 1v1, 1 = 2v2, 2 = entrenamiento
+// kind: 0 = 1v1, 1 = 2v2, 2 = entrenamiento, 3 = royale (6 jugadores, todos contra todos)
 static void start_match(int kind, int from) {
     practice = (kind == 2);
+    royale = (kind == 3);
     practiceFrom = from;
     dummyAttacks = 0;
-    nF = (kind == 1) ? 4 : 2;
+    nF = (kind == 1) ? 4 : (kind == 3 ? 6 : 2);
+    for (int i = 0; i < MAXF; i++) teamOf[i] = i & 1;
     if (nF == 4) { teamOf[0] = 0; teamOf[1] = 0; teamOf[2] = 1; teamOf[3] = 1; }
-    else { teamOf[0] = 0; teamOf[1] = 1; }
+    if (royale) for (int i = 0; i < MAXF; i++) teamOf[i] = i;
     sync_cfg(0);
     if (kind == 2) {
         CFG[0].level = 60;                 // todas las habilidades para practicar
@@ -1686,7 +1827,7 @@ static void start_match(int kind, int from) {
     } else if (kind == 0) {
         if (twoPlayer) sync_cfg(1);
         else set_cpu_cfg(1, curClass);
-    } else {
+    } else if (kind == 1) {
         if (twoPlayer) sync_cfg(1);
         else {
             set_cpu_cfg(1, curClass);      // aliado controlado por la CPU
@@ -1696,6 +1837,18 @@ static void start_match(int kind, int from) {
         }
         set_cpu_cfg(2, curClass);
         set_cpu_cfg(3, curClass);
+    } else {
+        if (twoPlayer) sync_cfg(1);
+        else set_cpu_cfg(1, curClass);
+        for (int i = 2; i < 6; i++) set_cpu_cfg(i, curClass);
+    }
+    // nombres que se muestran
+    snprintf(fname[0], sizeof(fname[0]), "J1");
+    for (int i = 1; i < MAXF; i++) {
+        if (i == 1 && twoPlayer) snprintf(fname[i], sizeof(fname[i]), "J2");
+        else if (royale) snprintf(fname[i], sizeof(fname[i]), "%s", LB_NAMES[(i * 2 + curClass) % 9]);
+        else if (nF == 4 && i == 1) snprintf(fname[i], sizeof(fname[i]), "ALIADO");
+        else snprintf(fname[i], sizeof(fname[i]), "CPU");
     }
     mode = M_FIGHT;
     camInit[0] = camInit[1] = 0;
@@ -1703,6 +1856,7 @@ static void start_match(int kind, int from) {
     memset(rewXP, 0, sizeof(rewXP));
     memset(rewLevel, 0, sizeof(rewLevel));
     memset(rewStat, 0, sizeof(rewStat));
+    memset(rewPlace, 0, sizeof(rewPlace));
     rewSkill[0] = rewSkill[1] = NULL;
     reset_match();
     if (practice) { state = ST_FIGHT; roundTime = 999.0f; }
@@ -1711,7 +1865,9 @@ static void start_match(int kind, int from) {
 static void enter_lobby(int fresh) {
     mode = M_LOBBY;
     practice = 0;
+    royale = 0;
     nF = 2;
+    if (fresh || !npcs[0].name) npc_init();
     for (int i = 0; i < 2; i++) {
         float x = i == 0 ? -1.8f : 1.8f;
         float z = fresh ? -15.0f : 11.0f;
@@ -1725,6 +1881,8 @@ static void enter_lobby(int fresh) {
         camInit[i] = 0;
     }
 }
+
+static void play_hurt(int idx) { (void)idx; sfx_play(SFX_HURT); }
 
 static void resolve_hit(int a, int s, int hitNo) {
     Fighter *f = &F[a];
@@ -1753,7 +1911,7 @@ static void resolve_hit(int a, int s, int hitNo) {
         o->atk = -1;
         o->cool = 0.2f;
         sfx_play(SFX_HEAVY);
-        if (a == 0 || (a == 1 && twoPlayer)) sfx_play(SFX_HURT);
+        if (a == 0 || (a == 1 && twoPlayer)) play_hurt(a);
         return;
     }
 
@@ -1770,7 +1928,7 @@ static void resolve_hit(int a, int s, int hitNo) {
     } else {
         int heavy = (sk->flags & FL_LAUNCH) != 0;
         sfx_play(heavy ? SFX_HEAVY : SFX_HIT);
-        if (ti == 0 || (ti == 1 && twoPlayer)) sfx_play(SFX_HURT);
+        if (ti == 0 || (ti == 1 && twoPlayer)) play_hurt(ti);
         o->flash = 0.15f;
         if ((sk->flags & FL_STUN) && last) {
             o->stun = heavy ? 0.5f : 0.28f;
@@ -2024,12 +2182,17 @@ static void apply_stat_gain(int human) {
 static void finish_match(void) {
     int nh = twoPlayer ? 2 : 1;
     for (int i = 0; i < nh; i++) {
-        int win = (matchWinner == teamOf[i]);
+        int win = royale ? (placeOf[i] == 1) : (matchWinner == teamOf[i]);
+        int xpBase = win ? 150 : 30;
+        if (royale) {
+            rewPlace[i] = placeOf[i];
+            if (!win) xpBase = 30 + (6 - placeOf[i]) * 10;
+        }
         if (win) PF[i].won++;
-        else if (matchWinner >= 0) PF[i].lost++;
+        else if (royale || matchWinner >= 0) PF[i].lost++;
         rewMoney[i] = win ? 300 : 0;
         PF[i].money += rewMoney[i];
-        rewXP[i] = (int)(dealtTotal[i] * 0.5f) + (win ? 150 : 30);
+        rewXP[i] = (int)(dealtTotal[i] * 0.5f) + xpBase;
         PF[i].xp += rewXP[i];
         rewLevel[i] = 0;
         rewSkill[i] = NULL;
@@ -2055,7 +2218,31 @@ static void team_status(int team, int *alive, float *hp) {
     }
 }
 
+static void end_round_royale(void) {
+    // puestos de los que siguen vivos: por vida restante
+    int idx[MAXF], n = 0;
+    for (int i = 0; i < nF; i++) if (F[i].hp > 0.0f) idx[n++] = i;
+    for (int i = 1; i < n; i++) {           // orden descendente por vida
+        int k = idx[i], j = i - 1;
+        while (j >= 0 && F[idx[j]].hp < F[k].hp) { idx[j + 1] = idx[j]; j--; }
+        idx[j + 1] = k;
+    }
+    for (int i = 0; i < n; i++) placeOf[idx[i]] = i + 1;
+    int w = n > 0 ? idx[0] : 0;
+    matchWinner = w;
+    roundWinner = w;
+    koEnd = (n <= 1);
+    F[w].celeb = 1;
+    F[w].celebT = 0;
+    state = ST_RNDEND;
+    stT = 3.0f;
+    matchOver = 1;
+    sfx_play(SFX_BELL);
+    finish_match();
+}
+
 static void end_round(void) {
+    if (royale) { end_round_royale(); return; }
     int a0, a1;
     float h0, h1;
     team_status(0, &a0, &h0);
@@ -2126,7 +2313,7 @@ static void game_step(float dt, float t, PadState *p, u32 *pressed) {
         stT -= dt;
         if (stT <= 0) {
             state = ST_FIGHT;
-            roundTime = ROUND_TIME;
+            roundTime = royale ? ROYALE_TIME : ROUND_TIME;
             fightMsgT = 1.0f;
             sfx_play(SFX_BELL);
         }
@@ -2134,6 +2321,20 @@ static void game_step(float dt, float t, PadState *p, u32 *pressed) {
     case ST_FIGHT: {
         roundTime -= dt;
         if (fightMsgT > 0) fightMsgT -= dt;
+        if (royale) {
+            for (int i = 0; i < nF; i++) {            // registra quien cae y en que puesto
+                if (F[i].hp <= 0.0f && !deadFlag[i]) {
+                    deadFlag[i] = 1;
+                    placeOf[i] = aliveCount;
+                    aliveCount--;
+                }
+            }
+            if (aliveCount <= 1 || roundTime <= 0) {
+                if (roundTime < 0) roundTime = 0;
+                end_round();
+            }
+            break;
+        }
         int a0, a1;
         float h0, h1;
         team_status(0, &a0, &h0);
@@ -2237,6 +2438,7 @@ static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navy) {
 
 static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy) {
     int nh = twoPlayer ? 2 : 1;
+    npc_update(dt, t);
     for (int i = 0; i < nh; i++) {
         Fighter *f = &F[i];
         if (lobbyMsgT[i] > 0) lobbyMsgT[i] -= dt;
@@ -2294,9 +2496,9 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
         }
         if (nearZone[i] >= 0 && (pressed[i] & PAD_CROSS)) {
             int k = ZN[nearZone[i]].kind;
-            if (k == Z_FIGHT || k == Z_2V2 || k == Z_TRAIN) {
+            if (k == Z_FIGHT || k == Z_2V2 || k == Z_TRAIN || k == Z_ROYALE) {
                 if (!(twoPlayer && ui[1 - i])) {
-                    start_match(k == Z_FIGHT ? 0 : (k == Z_2V2 ? 1 : 2), M_LOBBY);
+                    start_match(k == Z_FIGHT ? 0 : (k == Z_2V2 ? 1 : (k == Z_TRAIN ? 2 : 3)), M_LOBBY);
                     return;
                 }
             } else {
@@ -2310,9 +2512,8 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
 
 // ================================================================ HUD y pantallas
 static const char *name_of(int idx) {
-    if (idx == 0) return "J1";
-    if (idx == 1) return twoPlayer ? "J2" : (nF == 4 ? "ALIADO" : "CPU");
-    return "CPU";
+    if (mode == M_FIGHT && idx >= 0 && idx < MAXF) return fname[idx];
+    return idx == 0 ? "J1" : "J2";
 }
 
 static void grad_rect(float x0, float y0, float x1, float y1, u64 top, u64 bot) {
@@ -2365,7 +2566,24 @@ static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
     }
     // rivales
     int ec = 0;
-    for (int i = 0; i < nF; i++) {
+    if (royale) {
+        int alive = 0;
+        for (int i = 0; i < nF; i++) if (F[i].hp > 0.0f) alive++;
+        snprintf(buf, sizeof(buf), "VIVOS %d/%d", alive, nF);
+        draw_text(rx + bw - text_w(buf, ts), top - 4, ts, buf, C(255, 255, 255));
+        int row = 0;
+        float rh = big ? 13.0f : 11.0f;
+        for (int i = 0; i < nF; i++) {
+            if (i == me) continue;
+            float yy = top + 12 + row * rh;
+            int dead = F[i].hp <= 0.0f;
+            draw_text(rx, yy - 1, 1, name_of(i), dead ? C(110, 110, 110) : C(230, 230, 230));
+            draw_bar(rx + 36, yy, bw - 36, 6, dead ? 0.0f : F[i].hp / F[i].hpMax, 1,
+                     C(235, 60, 60), C(60, 30, 30));
+            row++;
+        }
+    }
+    for (int i = 0; i < nF && !royale; i++) {
         if (teamOf[i] == myTeam) continue;
         if (nF == 2) {
             draw_text(rx + bw - text_w(name_of(i), ts), top - 4, ts, name_of(i), C(255, 255, 255));
@@ -2378,16 +2596,19 @@ static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
         ec++;
     }
     if (!practice) {
-        for (int i = 0; i < 2; i++) {
-            rect(lx + bw - 28 + i * 14, top - 4, 10, 10, i < teamWins[myTeam] ? C(255, 210, 40) : C(60, 60, 60));
-            rect(rx + i * 14, top - 4, 10, 10, i < teamWins[1 - myTeam] ? C(255, 210, 40) : C(60, 60, 60));
+        if (!royale) {
+            for (int i = 0; i < 2; i++) {
+                rect(lx + bw - 28 + i * 14, top - 4, 10, 10, i < teamWins[myTeam] ? C(255, 210, 40) : C(60, 60, 60));
+                rect(rx + i * 14, top - 4, 10, 10, i < teamWins[1 - myTeam] ? C(255, 210, 40) : C(60, 60, 60));
+            }
         }
         int secs = (int)ceilf(roundTime);
-        if (state == ST_COUNT) secs = (int)ROUND_TIME;
+        if (state == ST_COUNT) secs = (int)(royale ? ROYALE_TIME : ROUND_TIME);
         if (secs < 0) secs = 0;
         snprintf(buf, sizeof(buf), "%d", secs);
         draw_text_c(vx + vw * 0.5f, top, big ? 4 : 3, buf, C(255, 255, 255));
-        snprintf(buf, sizeof(buf), "RONDA %d", roundNo);
+        if (royale) snprintf(buf, sizeof(buf), "ROYALE");
+        else snprintf(buf, sizeof(buf), "RONDA %d", roundNo);
         draw_text_c(vx + vw * 0.5f, top + (big ? 26 : 22), ts, buf, C(255, 200, 80));
     } else {
         draw_text_c(vx + vw * 0.5f, top, ts, "ENTRENA", C(255, 200, 80));
@@ -2429,6 +2650,46 @@ static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
     if (practice) {
         snprintf(buf, sizeof(buf), "START: DUMMY %s  SELECT: SALIR", dummyAttacks ? "ATACA" : "QUIETO");
         draw_text_c(vx + vw * 0.5f, by - 28, 1, buf, C(220, 220, 220));
+        return;
+    }
+
+    if (royale) {
+        float cyr = vy + vh * 0.28f;
+        float cxr = vx + vw * 0.5f;
+        if (state == ST_COUNT) {
+            snprintf(buf, sizeof(buf), "%d", (int)ceilf(stT));
+            draw_text_c(cxr, cyr, big ? 10 : 8, buf, C(255, 255, 255));
+        } else if (state == ST_FIGHT && fightMsgT > 0) {
+            draw_text_c(cxr, cyr, big ? 7 : 5, "ROYALE!", C(255, 220, 60));
+        } else if (state == ST_FIGHT && F[me].hp <= 0.0f) {
+            draw_text_c(cxr, cyr, big ? 5 : 4, "ELIMINADO", C(255, 90, 80));
+            snprintf(buf, sizeof(buf), "PUESTO %d", placeOf[me]);
+            draw_text_c(cxr, cyr + (big ? 44 : 34), ts + 1, buf, C(255, 255, 255));
+        } else if (state == ST_RNDEND || state == ST_MATCHEND) {
+            snprintf(buf, sizeof(buf), "GANA %s", name_of(matchWinner));
+            draw_text_c(cxr, cyr, big ? 6 : 4, buf, C(255, 220, 60));
+            float yy = cyr + (big ? 52 : 36);
+            int nh = twoPlayer ? 2 : 1;
+            if (me < nh) {
+                snprintf(buf, sizeof(buf), "PUESTO %d", rewPlace[me]);
+                draw_text_c(cxr, yy, ts + 1, buf, C(255, 255, 255));
+                yy += big ? 26 : 20;
+                if (rewMoney[me] > 0) {
+                    snprintf(buf, sizeof(buf), "+%d B$", rewMoney[me]);
+                    draw_text_c(cxr, yy, ts + 1, buf, C(255, 215, 60));
+                    yy += big ? 26 : 20;
+                }
+                snprintf(buf, sizeof(buf), "+%d XP", rewXP[me]);
+                draw_text_c(cxr, yy, ts, buf, C(120, 220, 255));
+                yy += big ? 20 : 14;
+                if (rewLevel[me] > 0) {
+                    snprintf(buf, sizeof(buf), "NIVEL %d!", rewLevel[me]);
+                    draw_text_c(cxr, yy, ts + 1, buf, C(120, 255, 140));
+                    yy += big ? 26 : 20;
+                }
+            }
+            if (state == ST_MATCHEND) draw_text_c(cxr, yy + 4, ts, "START: VOLVER AL LOBBY", C(255, 255, 255));
+        }
         return;
     }
 
@@ -2706,6 +2967,7 @@ static void draw_lobby_hud(int me, float vx, float vy, float vw, float vh) {
         int k = ZN[z].kind;
         if (k == Z_FIGHT) snprintf(buf, sizeof(buf), "X: PELEA 1V1 %s", twoPlayer ? "J1 VS J2" : "VS CPU");
         else if (k == Z_2V2) snprintf(buf, sizeof(buf), "X: 2V2 %s", twoPlayer ? "J1+J2 VS CPU" : "CON ALIADO");
+        else if (k == Z_ROYALE) snprintf(buf, sizeof(buf), "X: ROYALE 6 JUGADORES");
         else snprintf(buf, sizeof(buf), "X: %s", ZN[z].label);
         draw_text_c(vx + vw * 0.5f, big ? vy + vh - 58 : vy + vh * 0.56f, ts, buf, C(255, 255, 255));
     }
@@ -2739,6 +3001,13 @@ static void draw_world_labels(int me, float vx, float vy, float vw, float vh) {
             sx > vx - 60 && sx < vx + vw + 60 && sy > vy - 20 && sy < vy + vh + 20)
             draw_text_c(sx, sy, d < 16.0f ? 2 : 1, "ARENA", C(255, 220, 120));
     }
+    for (int i = 0; i < N_NPC; i++) {
+        float sx, sy, d;
+        if (!project_point(v3(npcs[i].f.x, 3.0f, npcs[i].f.z), &sx, &sy, &d)) continue;
+        if (d > 24.0f) continue;
+        if (sx < vx - 60 || sx > vx + vw + 60 || sy < vy - 20 || sy > vy + vh + 20) continue;
+        draw_text_c(sx, sy, 1, npcs[i].name, C(200, 205, 225));
+    }
     int nh = twoPlayer ? 2 : 1;
     for (int i = 0; i < nh; i++) {
         float sx, sy, d;
@@ -2755,7 +3024,8 @@ static u64 scissor_bits(int x0, int x1, int y0, int y1) {
 static void shirt_color(int i, float *r, float *g, float *b) {
     static const float two[2][3] = {{235, 235, 235}, {200, 40, 40}};
     static const float four[4][3] = {{235, 235, 235}, {130, 190, 255}, {200, 40, 40}, {230, 120, 40}};
-    const float *c = (nF == 4) ? four[i & 3] : two[i & 1];
+    static const float six[6][3] = {{235, 235, 235}, {130, 190, 255}, {200, 40, 40}, {230, 120, 40}, {120, 200, 90}, {190, 90, 220}};
+    const float *c = (nF == 6) ? six[i % 6] : ((nF == 4) ? four[i & 3] : two[i & 1]);
     *r = c[0]; *g = c[1]; *b = c[2];
 }
 
@@ -2783,6 +3053,8 @@ static void render_view(int me, int vx, int vy, int vw, int vh) {
         int nh = twoPlayer ? 2 : 1;
         for (int i = 0; i < nh; i++)
             draw_boxer(i, i == 0 ? 235.0f : 200.0f, i == 0 ? 235.0f : 60.0f, i == 0 ? 245.0f : 60.0f);
+        for (int i = 0; i < N_NPC; i++)
+            draw_boxer_p(&npcs[i].f, &npcs[i].cfg, npcs[i].shirt[0], npcs[i].shirt[1], npcs[i].shirt[2]);
         flush_items();
         gsKit_queue_exec(gs);
         draw_world_labels(me, (float)vx, (float)vy, (float)vw, (float)vh);
@@ -2796,7 +3068,8 @@ static void render_view(int me, int vx, int vy, int vw, int vh) {
     float d = sqrtf(dx * dx + dz * dz);
     if (d < 0.01f) { dx = 0; dz = 1; d = 1; }
     float fx = dx / d, fz = dz / d;
-    V3 want = v3(a->x - fx * 7.0f, 4.2f, a->z - fz * 7.0f);
+    float camD = (nF >= 6) ? 8.8f : 7.0f, camH = (nF >= 6) ? 5.4f : 4.2f;
+    V3 want = v3(a->x - fx * camD, camH, a->z - fz * camD);
     if (!camInit[me]) { camState[me] = want; camInit[me] = 1; }
     camState[me].x += (want.x - camState[me].x) * 0.12f;
     camState[me].y += (want.y - camState[me].y) * 0.12f;
@@ -2940,7 +3213,8 @@ static void render_tutorial(void) {
         "CADA HABILIDAD SE DESBLOQUEA POR NIVEL",
         "LOBBY: X EN LAS ZONAS - R1/L1 GIRA CAMARA",
         "TRIANGULO: PERFIL   CUADRADO: AJUSTES",
-        "1V1, 2V2 Y ENTRENAMIENTO EN EL LOBBY",
+        "1V1, 2V2, ROYALE Y ENTRENAMIENTO EN EL LOBBY",
+        "ROYALE: 6 LUCHADORES, GANA EL ULTIMO EN PIE",
         "GANA 300 B$ POR CADA VICTORIA",
         "START: JUGADOR 2   SELECT: SALIR",
         "PROGRESO: GUARDAR EN EL MENU O EN EL BANCO"};
