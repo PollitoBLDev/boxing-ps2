@@ -764,6 +764,27 @@ typedef struct {
 } Profile;
 static Profile PF[2];
 
+// ---- datos derivados de cada guante (para la tienda)
+static int glove_class(int g) { int r = GL[g].req; return r >= 60 ? 3 : (r >= 40 ? 2 : (r >= 20 ? 1 : 0)); }
+static float glove_mv(int g) { return GL[g].spd * 0.5f; }     // bono de velocidad de movimiento
+static float glove_en(int g) { return GL[g].dmg * 0.4f; }     // bono de recuperacion de energia
+static int glove_sell(int g) { return GL[g].price / 2; }
+
+// ---- historial de compras y ventas (el mas reciente primero)
+typedef struct { signed char type, glove; short pad; int amount, stamp; } HistEntry;   // type 1 compra, 2 venta
+#define HIST_MAX 24
+static HistEntry hist[2][HIST_MAX];
+static int histCount[2];
+static void hist_push(int p, int type, int glove, int amount) {
+    for (int k = HIST_MAX - 1; k > 0; k--) hist[p][k] = hist[p][k - 1];
+    hist[p][0].type = (signed char)type;
+    hist[p][0].glove = (signed char)glove;
+    hist[p][0].pad = 0;
+    hist[p][0].amount = amount;
+    hist[p][0].stamp = PF[p].won + PF[p].lost;
+    if (histCount[p] < HIST_MAX) histCount[p]++;
+}
+
 static int xp_needed(int level) { return 60 + 10 * level; }
 static int stat_need(int lvl) { return 40 + lvl * 8; }
 static const char *STAT_NAME[4] = {"FUERZA", "VELOCIDAD", "DESTREZA", "RESISTENCIA"};
@@ -1604,6 +1625,7 @@ static float stT, roundTime, fightMsgT, msgT;
 static int rewMoney[2], rewXP[2], rewLevel[2], rewStat[2][4];
 static const char *rewSkill[2];
 static int ui[2], uiSel[2], nearZone[2];
+static int uiTab[2], uiSort[2];       // tienda de guantes: pestana y orden
 static char uiMsg[2][40];
 static float uiMsgT[2];
 static float camYaw[2];
@@ -1636,8 +1658,8 @@ static void sync_cfg(int i) {
     CFG[i].body = p->body;
     CFG[i].aiDelay = CFG[i].aiGuard = CFG[i].aiDodge = 0;
     CFG[i].atkSpd = (1.0f + g->spd) * stat_atk(p);
-    CFG[i].moveMul = stat_move(p);
-    CFG[i].enRegen = stat_regen(p);
+    CFG[i].moveMul = stat_move(p) * (1.0f + glove_mv(p->gloveEq));
+    CFG[i].enRegen = stat_regen(p) * (1.0f + glove_en(p->gloveEq));
 }
 
 static void set_cpu_cfg(int i, int cls) {
@@ -1670,7 +1692,7 @@ static void set_msg(int i, const char *s, float t) {
 #define SAVE_FILE "mc0:BOXINGPS2/SAVE.DAT"
 #endif
 
-typedef struct { char magic[4]; int version; Profile pf[2]; int audio; int reserved[3]; } SaveData;
+typedef struct { char magic[4]; int version; Profile pf[2]; int audio; int reserved[3]; HistEntry hist[2][HIST_MAX]; int histCount[2]; } SaveData;
 
 static void mc_setup(void) {
     int a = SifLoadModule("rom0:MCMAN", 0, NULL);
@@ -1715,6 +1737,10 @@ static int save_game(void) {
     sd.pf[0] = PF[0];
     sd.pf[1] = PF[1];
     sd.audio = audioMode;
+    memcpy(sd.hist, hist, sizeof(hist));
+    sd.histCount[0] = histCount[0];
+    sd.histCount[1] = histCount[1];
+    sd.version = 3;
     size_t n = fwrite(&sd, sizeof(sd), 1, f);
     fclose(f);
     return n == 1;
@@ -1734,7 +1760,17 @@ static int load_game(void) {
     PF[1] = sd.pf[1];
     sanitize_profile(&PF[0]);
     sanitize_profile(&PF[1]);
-    if (sd.version >= 2 && n >= sizeof(sd) && sd.audio >= 0 && sd.audio <= 2) audioMode = sd.audio;
+    if (sd.version >= 2 && n >= offsetof(SaveData, hist) && sd.audio >= 0 && sd.audio <= 2) audioMode = sd.audio;
+    if (sd.version >= 3 && n >= sizeof(sd)) {
+        memcpy(hist, sd.hist, sizeof(hist));
+        for (int k = 0; k < 2; k++) {
+            histCount[k] = sd.histCount[k];
+            if (histCount[k] < 0) histCount[k] = 0;
+            if (histCount[k] > HIST_MAX) histCount[k] = HIST_MAX;
+            for (int j = 0; j < histCount[k]; j++)
+                if (hist[k][j].glove < 0 || hist[k][j].glove >= N_GLOVES || hist[k][j].type < 1 || hist[k][j].type > 2) { histCount[k] = j; break; }
+        }
+    }
     return 1;
 }
 
@@ -2374,8 +2410,95 @@ static int ui_count(int kind) {
     }
 }
 
-static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navy) {
+// lista de guantes de una pestana: 1 inventario (los que tienes), 2 tienda (todos)
+static int glove_list(int p, int tab, int sort, int *out) {
+    int n = 0;
+    for (int gi = 0; gi < N_GLOVES; gi++) {
+        if (tab == 1 && !(PF[p].gloveOwn & (1u << gi))) continue;
+        out[n++] = gi;
+    }
+    if (sort > 0) {
+        for (int i = 1; i < n; i++) {
+            int k = out[i], j = i - 1;
+            while (j >= 0 && (sort == 1 ? GL[out[j]].price < GL[k].price
+                                        : strcmp(GL[out[j]].name, GL[k].name) > 0)) {
+                out[j + 1] = out[j];
+                j--;
+            }
+            out[j + 1] = k;
+        }
+    }
+    return n;
+}
+
+static int glove_cols(void) { return twoPlayer ? 3 : 6; }
+
+static void glove_ui_update(int i, u32 *pressed, int navx, int navy) {
     Profile *pf = &PF[i];
+    if (pressed[i] & PAD_CIRCLE) {
+        ui[i] = UI_NONE;
+        sync_cfg(i);
+        return;
+    }
+    int oldTab = uiTab[i];
+    if (pressed[i] & PAD_R1) uiTab[i] = (uiTab[i] + 1) % 3;
+    if (pressed[i] & PAD_L1) uiTab[i] = (uiTab[i] + 2) % 3;
+    if (uiTab[i] != oldTab) { uiSel[i] = 0; return; }
+    if ((pressed[i] & PAD_SQUARE) && uiTab[i] != 0) { uiSort[i] = (uiSort[i] + 1) % 3; uiSel[i] = 0; return; }
+
+    int list[N_GLOVES];
+    int n;
+    int cols = glove_cols();
+    if (uiTab[i] == 0) {
+        n = histCount[i];
+        if (navy > 0) uiSel[i]--;
+        if (navy < 0) uiSel[i]++;
+    } else {
+        n = glove_list(i, uiTab[i], uiSort[i], list);
+        if (navx > 0) uiSel[i]++;
+        if (navx < 0) uiSel[i]--;
+        if (navy > 0) uiSel[i] -= cols;
+        if (navy < 0) uiSel[i] += cols;
+    }
+    if (n <= 0) { uiSel[i] = 0; return; }
+    if (uiSel[i] < 0) uiSel[i] = 0;
+    if (uiSel[i] >= n) uiSel[i] = n - 1;
+    if (uiTab[i] == 0) return;
+
+    int sg = list[uiSel[i]];
+    int owned = (pf->gloveOwn & (1u << sg)) != 0;
+    if (pressed[i] & PAD_CROSS) {
+        if (owned) {
+            pf->gloveEq = sg;
+            ui_msg(i, "EQUIPADO");
+        } else if (pf->level < GL[sg].req) {
+            ui_msg(i, "NIVEL REQUERIDO");
+        } else if (pf->money >= GL[sg].price) {
+            pf->money -= GL[sg].price;
+            pf->gloveOwn |= (1u << sg);
+            hist_push(i, 1, sg, GL[sg].price);
+            ui_msg(i, "COMPRADO - EN TU INVENTARIO");
+        } else {
+            ui_msg(i, "NO ALCANZA");
+        }
+        sync_cfg(i);
+    } else if ((pressed[i] & PAD_TRIANGLE) && uiTab[i] == 1) {
+        if (sg == 0) ui_msg(i, "NO SE PUEDE VENDER");
+        else if (pf->gloveEq == sg) ui_msg(i, "EQUIPA OTRO PARA VENDER");
+        else {
+            pf->money += glove_sell(sg);
+            pf->gloveOwn &= ~(1u << sg);
+            hist_push(i, 2, sg, glove_sell(sg));
+            ui_msg(i, "VENDIDO");
+            int m = glove_list(i, 1, uiSort[i], list);
+            if (uiSel[i] >= m) uiSel[i] = m > 0 ? m - 1 : 0;
+        }
+    }
+}
+
+static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navx, int navy) {
+    Profile *pf = &PF[i];
+    if (ui[i] == UI_GLOVES) { glove_ui_update(i, pressed, navx, navy); return; }
     int n = ui_count(ui[i]);
     (void)p;
     if (navy > 0) uiSel[i] = (uiSel[i] + n - 1) % n;
@@ -2436,7 +2559,7 @@ static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navy) {
     }
 }
 
-static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy) {
+static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navx, int *navy) {
     int nh = twoPlayer ? 2 : 1;
     npc_update(dt, t);
     for (int i = 0; i < nh; i++) {
@@ -2456,7 +2579,7 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
             set_msg(i, "TRUCO: +5000 B$", 2.0f);
         }
         if (ui[i]) {
-            ui_update(i, dt, p, pressed, navy[i]);
+            ui_update(i, dt, p, pressed, navx[i], navy[i]);
             f->bob = sinf(t * 3.0f) * 0.02f;
             f->moveAmt = 0;
             continue;
@@ -2503,7 +2626,8 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navy
                 }
             } else {
                 ui[i] = (k == Z_GLOVES) ? UI_GLOVES : (k == Z_ANIMS ? UI_ANIMS : UI_BANK);
-                uiSel[i] = (k == Z_GLOVES) ? PF[i].gloveEq : (k == Z_ANIMS ? PF[i].animEq : 0);
+                uiSel[i] = (k == Z_ANIMS) ? PF[i].animEq : 0;
+                if (k == Z_GLOVES) { uiTab[i] = 2; uiSort[i] = 0; }
                 uiMsgT[i] = 0;
             }
         }
@@ -2757,6 +2881,267 @@ static void panel_box(float x, float y, float w, float h) {
     rect(x, y, w, h, C(24, 24, 34));
 }
 
+// ================================================================ tienda de guantes (Historial / Inventario / Tienda)
+static const char *CLASS_LABEL[4] = {"CLASE C", "CLASE B", "CLASE A", "CLASE S"};
+static const char *SORT_LABEL[3] = {"CLASE", "PRECIO", "NOMBRE"};
+
+static int cscale(int v, float k) { int r = (int)(v * k); return r > 255 ? 255 : r; }
+
+static void draw_glove_icon(float cx, float cy, float s, int r, int g, int b, int dim) {
+    float k = dim ? 0.45f : 1.0f;
+    u64 black = C(0, 0, 0);
+    u64 base = C(cscale(r, k), cscale(g, k), cscale(b, k));
+    u64 dark = C(cscale(r, 0.62f * k), cscale(g, 0.62f * k), cscale(b, 0.62f * k));
+    u64 light = C(cscale(r, 1.35f * k), cscale(g, 1.35f * k), cscale(b, 1.35f * k));
+    u64 cuff = C(cscale(235, k), cscale(235, k), cscale(240, k));
+    rect(cx - 0.52f * s, cy - 0.56f * s, 1.04f * s, 0.9f * s, black);
+    rect(cx - 0.66f * s, cy - 0.22f * s, 0.34f * s, 0.54f * s, black);
+    rect(cx - 0.45f * s, cy + 0.22f * s, 0.9f * s, 0.46f * s, black);
+    rect(cx - 0.46f * s, cy - 0.5f * s, 0.92f * s, 0.78f * s, base);
+    rect(cx - 0.6f * s, cy - 0.16f * s, 0.24f * s, 0.42f * s, dark);
+    rect(cx - 0.34f * s, cy - 0.42f * s, 0.4f * s, 0.14f * s, light);
+    rect(cx - 0.41f * s, cy + 0.27f * s, 0.82f * s, 0.37f * s, cuff);
+}
+
+static void draw_gstat(float x, float y, float w, float rh, int g, int ts) {
+    static const char *lab[4] = {"STR", "SPD", "DEX", "END"};
+    static const float mx[4] = {48.0f, 16.0f, 32.0f, 19.0f};
+    static const int col[4][3] = {{235, 80, 90}, {80, 120, 255}, {250, 200, 60}, {80, 220, 120}};
+    float val[4] = {GL[g].dmg * 100.0f, glove_mv(g) * 100.0f, GL[g].spd * 100.0f, glove_en(g) * 100.0f};
+    for (int k = 0; k < 4; k++) {
+        float yy = y + k * (rh + 2);
+        rect(x - 1, yy - 1, w + 2, rh + 2, C(0, 0, 0));
+        rect(x, yy, w, rh, C(col[k][0] / 5, col[k][1] / 5, col[k][2] / 5));
+        float fw = w * clampf(val[k] / mx[k], 0.0f, 1.0f);
+        if (fw >= 1.0f) rect(x, yy, fw, rh, C(col[k][0], col[k][1], col[k][2]));
+        char b[16];
+        snprintf(b, sizeof(b), "+%d%%", (int)(val[k] + 0.5f));
+        float ty = yy + (rh - ts * 5) * 0.5f;
+        draw_text(x + 3, ty, ts, lab[k], C(255, 255, 255));
+        draw_text(x + w - 3 - text_w(b, ts), ty, ts, b, C(255, 255, 255));
+    }
+}
+
+static void draw_btn(float x, float y, float w, float h, const char *label, int ts, int r, int g, int b, int active) {
+    rect(x - 1, y - 1, w + 2, h + 2, C(0, 0, 0));
+    rect(x, y, w, h, active ? C(r, g, b) : C(r / 3, g / 3, b / 3));
+    draw_text_c(x + w * 0.5f, y + (h - ts * 5) * 0.5f, ts, label, active ? C(255, 255, 255) : C(170, 170, 170));
+}
+
+static void draw_glove_shop(int me, float vx, float vy, float vw, float vh) {
+    int big = vw >= 500;
+    int ts = big ? 2 : 1;
+    int tab = uiTab[me];
+    int sel = uiSel[me];
+    const Profile *pf = &PF[me];
+    int list[N_GLOVES];
+    int n = (tab == 0) ? histCount[me] : glove_list(me, tab, uiSort[me], list);
+    if (sel >= n) sel = n > 0 ? n - 1 : 0;
+    int sg = -1;
+    if (n > 0) sg = (tab == 0) ? hist[me][sel].glove : list[sel];
+
+    float px, py, pw, ph, leftW = 0, contentX, contentY, contentW, tabsY, tabH;
+    int cols, visRows;
+    float cellW, cellH;
+    if (big) {
+        px = vx + 22; py = vy + 34; pw = vw - 44; ph = vh - 34 - 44;
+        leftW = 190;
+        contentX = px + leftW + 10; contentW = pw - leftW - 14;
+        tabsY = py + 4; tabH = 22;
+        contentY = tabsY + tabH + 4;
+        cols = 6; visRows = 3;
+        cellW = contentW / cols;
+        cellH = (py + ph - 30 - contentY) / visRows;
+    } else {
+        px = vx + 4; py = vy + 16; pw = vw - 8; ph = vh - 16 - 24;
+        contentX = px + 4; contentW = pw - 8;
+        tabsY = py + 3; tabH = 16;
+        contentY = tabsY + tabH + 4;
+        cols = 3; visRows = 4;
+        cellW = contentW / cols;
+        cellH = 46;
+    }
+    rect(px - 3, py - 3, pw + 6, ph + 6, C(255, 160, 40));
+    rect(px, py, pw, ph, C(26, 30, 34));
+
+    // dinero arriba
+    char buf[64];
+    snprintf(buf, sizeof(buf), "B$ %d", pf->money);
+    draw_text(px, big ? vy + 10 : vy + 4, ts, buf, C(255, 215, 60));
+
+    // pestanas
+    static const char *tabName[3] = {"HISTORIAL", "INVENTARIO", "TIENDA"};
+    static const int tabCol[3][3] = {{200, 120, 40}, {60, 110, 220}, {60, 190, 90}};
+    float tw = (contentW - 8) / 3.0f;
+    for (int t = 0; t < 3; t++) {
+        float tx = contentX + t * (tw + 4);
+        int on = (t == tab);
+        rect(tx - 1, tabsY - 1, tw + 2, tabH + 2, on ? C(255, 255, 255) : C(0, 0, 0));
+        rect(tx, tabsY, tw, tabH, on ? C(tabCol[t][0], tabCol[t][1], tabCol[t][2])
+                                      : C(tabCol[t][0] / 4, tabCol[t][1] / 4, tabCol[t][2] / 4));
+        draw_text_c(tx + tw * 0.5f, tabsY + (tabH - ts * 5) * 0.5f, ts, tabName[t], on ? C(255, 255, 255) : C(150, 150, 150));
+    }
+
+    // contenido: cuadricula de guantes o lista del historial
+    int rows = (n + cols - 1) / cols;
+    if (tab == 0) {
+        float rowH = big ? 30.0f : 24.0f;
+        int vis = (int)((py + ph - (big ? 30 : 4) - contentY) / rowH);
+        if (vis < 1) vis = 1;
+        int top = sel - vis / 2;
+        if (top > n - vis) top = n - vis;
+        if (top < 0) top = 0;
+        if (n == 0) draw_text_c(contentX + contentW * 0.5f, contentY + 40, ts, "SIN MOVIMIENTOS AUN", C(180, 180, 180));
+        for (int r = 0; r < vis && top + r < n; r++) {
+            const HistEntry *he = &hist[me][top + r];
+            float yy = contentY + r * rowH;
+            int buy = (he->type == 1);
+            rect(contentX, yy, contentW, rowH - 2, buy ? C(36, 70, 36) : C(78, 38, 38));
+            rect(contentX, yy, 5, rowH - 2, buy ? C(70, 230, 70) : C(235, 70, 70));
+            if (top + r == sel) { rect(contentX, yy, contentW, 1, C(255, 255, 255)); rect(contentX, yy + rowH - 3, contentW, 1, C(255, 255, 255)); }
+            snprintf(buf, sizeof(buf), "%s: %s", buy ? "COMPRADO" : "VENDIDO", GL[he->glove].name);
+            draw_text(contentX + 10, yy + 3, ts, buf, C(255, 255, 255));
+            snprintf(buf, sizeof(buf), "%s%d B$", buy ? "-" : "+", he->amount);
+            draw_text(contentX + 10, yy + 3 + ts * 7, 1, buf, buy ? C(255, 140, 130) : C(120, 255, 140));
+            snprintf(buf, sizeof(buf), "PARTIDA %d", he->stamp);
+            draw_text(contentX + contentW - 8 - text_w(buf, 1), yy + 4, 1, buf, C(210, 210, 210));
+            draw_glove_icon(contentX + contentW - 24, yy + rowH * 0.5f - 1, rowH * 0.28f,
+                            GL[he->glove].r, GL[he->glove].g, GL[he->glove].b, 0);
+        }
+    } else {
+        int selRow = sel / cols;
+        int top = selRow - (visRows - 1) / 2;
+        if (top > rows - visRows) top = rows - visRows;
+        if (top < 0) top = 0;
+        for (int r = 0; r < visRows; r++) {
+            for (int c = 0; c < cols; c++) {
+                int idx = (top + r) * cols + c;
+                if (idx >= n) continue;
+                int gi = list[idx];
+                float cx0 = contentX + c * cellW, cy0 = contentY + r * cellH;
+                int owned = (pf->gloveOwn & (1u << gi)) != 0;
+                int locked = !owned && pf->level < GL[gi].req;
+                int cls = glove_class(gi);
+                int isSel = (idx == sel);
+                if (isSel) rect(cx0 + 1, cy0 + 1, cellW - 2, cellH - 2, C(255, 255, 255));
+                u64 border = (tab == 1) ? C(CL[cls].r, CL[cls].g, CL[cls].b) : C(0, 0, 0);
+                rect(cx0 + 2, cy0 + 2, cellW - 4, cellH - 4, border);
+                rect(cx0 + 4, cy0 + 4, cellW - 8, cellH - 8, C(34, 40, 46));
+                int dim = (tab == 2 && owned) || locked;
+                float ics = big ? 25.0f : 14.0f;
+                draw_glove_icon(cx0 + cellW * 0.5f, cy0 + cellH * 0.45f, ics, GL[gi].r, GL[gi].g, GL[gi].b, dim);
+                if (locked) draw_padlock(cx0 + cellW * 0.5f, cy0 + cellH * 0.42f, big ? 5.0f : 4.0f, C(230, 230, 230));
+                // etiqueta de precio / estado arriba, nombre abajo
+                if (tab == 2) {
+                    if (owned) snprintf(buf, sizeof(buf), "TENGO");
+                    else if (locked) snprintf(buf, sizeof(buf), "NIV %d", GL[gi].req);
+                    else snprintf(buf, sizeof(buf), "%d", GL[gi].price);
+                    u64 pc = owned ? C(170, 170, 170) : (locked ? C(255, 110, 110) : C(90, 255, 120));
+                    draw_text(cx0 + 6, cy0 + 6, 1, buf, pc);
+                } else if (pf->gloveEq == gi) {
+                    draw_text(cx0 + 6, cy0 + 6, 1, "EQUIP.", C(255, 230, 90));
+                }
+                draw_text_c(cx0 + cellW * 0.5f, cy0 + cellH - 14, 1, GL[gi].name, C(240, 240, 240));
+            }
+        }
+        if (n == 0) draw_text_c(contentX + contentW * 0.5f, contentY + 40, ts, "NO TIENES GUANTES", C(180, 180, 180));
+    }
+
+    // panel de detalle
+    float dx, dy, dw;
+    int hasG = (sg >= 0);
+    int owned = hasG && (pf->gloveOwn & (1u << sg));
+    int equipped = hasG && pf->gloveEq == sg;
+    if (big) {
+        dx = px + 4; dy = py + 4; dw = leftW - 4;
+        rect(dx, dy, dw, ph - 8, C(36, 42, 50));
+        if (hasG) {
+            int cls = glove_class(sg);
+            draw_text(dx + 8, dy + 8, 2, CLASS_LABEL[cls], C(CL[cls].r, CL[cls].g, CL[cls].b));
+            draw_glove_icon(dx + dw * 0.5f, dy + 70, 46, GL[sg].r, GL[sg].g, GL[sg].b, 0);
+            draw_text_c(dx + dw * 0.5f, dy + 118, 2, GL[sg].name, C(255, 255, 255));
+            if (tab == 0) {
+                int spent = 0, got = 0;
+                for (int k = 0; k < histCount[me]; k++) { if (hist[me][k].type == 1) spent += hist[me][k].amount; else got += hist[me][k].amount; }
+                snprintf(buf, sizeof(buf), "GASTADO %d", spent);
+                draw_text_c(dx + dw * 0.5f, dy + 142, 1, buf, C(255, 140, 130));
+                snprintf(buf, sizeof(buf), "VENDIDO %d", got);
+                draw_text_c(dx + dw * 0.5f, dy + 154, 1, buf, C(120, 255, 140));
+                snprintf(buf, sizeof(buf), "%d / %d", sel + 1, n);
+                draw_text_c(dx + dw * 0.5f, dy + 170, 1, buf, C(200, 200, 200));
+            } else {
+                float by = dy + 138;
+                if (!owned) {
+                    if (pf->level < GL[sg].req) {
+                        snprintf(buf, sizeof(buf), "REQUIERE NIVEL %d", GL[sg].req);
+                        draw_btn(dx + 8, by, dw - 16, 22, buf, 1, 150, 40, 40, 1);
+                    } else {
+                        snprintf(buf, sizeof(buf), "X: COMPRAR %d B$", GL[sg].price);
+                        draw_btn(dx + 8, by, dw - 16, 22, buf, 1, 40, 150, 60, pf->money >= GL[sg].price);
+                    }
+                } else if (equipped) {
+                    draw_btn(dx + 8, by, dw - 16, 22, "EQUIPADO", 1, 60, 90, 160, 0);
+                } else {
+                    draw_btn(dx + 8, by, dw - 16, 22, "X: EQUIPAR", 1, 50, 100, 200, 1);
+                }
+                if (tab == 1) {
+                    snprintf(buf, sizeof(buf), "TRIANGULO: VENDER %d", glove_sell(sg));
+                    draw_btn(dx + 8, by + 26, dw - 16, 22, buf, 1, 160, 50, 50, owned && !equipped && sg != 0);
+                }
+            }
+            draw_gstat(dx + 8, dy + ph - 8 - 4 * 15 - 8, dw - 16, 13, sg, 1);
+        }
+    } else {
+        dy = contentY + visRows * cellH + 3;
+        dx = px + 4; dw = pw - 8;
+        float dh = py + ph - 16 - dy;
+        rect(dx, dy, dw, dh, C(36, 42, 50));
+        if (hasG) {
+            int cls = glove_class(sg);
+            draw_glove_icon(dx + 22, dy + 24, 16, GL[sg].r, GL[sg].g, GL[sg].b, 0);
+            draw_text(dx + 46, dy + 5, 1, CLASS_LABEL[cls], C(CL[cls].r, CL[cls].g, CL[cls].b));
+            draw_text(dx + 46, dy + 15, 1, GL[sg].name, C(255, 255, 255));
+            if (tab == 0) {
+                snprintf(buf, sizeof(buf), "%d / %d", sel + 1, n);
+                draw_text(dx + 46, dy + 27, 1, buf, C(200, 200, 200));
+            } else if (!owned) {
+                if (pf->level < GL[sg].req) snprintf(buf, sizeof(buf), "NIVEL %d", GL[sg].req);
+                else snprintf(buf, sizeof(buf), "X: COMPRAR %d", GL[sg].price);
+                draw_text(dx + 46, dy + 27, 1, buf, pf->level < GL[sg].req ? C(255, 110, 110) : C(90, 255, 120));
+            } else {
+                draw_text(dx + 46, dy + 27, 1, equipped ? "EQUIPADO" : "X: EQUIPAR", C(120, 190, 255));
+                if (tab == 1 && !equipped && sg != 0) {
+                    snprintf(buf, sizeof(buf), "T: VENDER %d", glove_sell(sg));
+                    draw_text(dx + 46, dy + 38, 1, buf, C(255, 130, 120));
+                }
+            }
+            float sbw = dw * 0.45f;
+            draw_gstat(dx + dw - sbw - 4, dy + 4, sbw, 10, sg, 1);
+        }
+    }
+
+    // mensajes y pie de pagina
+    if (uiMsgT[me] > 0) {
+        float my = big ? py + ph - 96 : py + ph - 24;
+        float mxp = big ? px + leftW * 0.5f + 2 : px + pw * 0.5f;
+        draw_text_c(mxp, my, 1, uiMsg[me], C(120, 255, 140));
+    }
+    if (big) {
+        float fy = py + ph + 6;
+        draw_btn(px, fy, 90, 22, "O: CERRAR", 1, 190, 50, 50, 1);
+        draw_text(px + 100, fy + 2, 1, "L1/R1: PESTANA", C(220, 220, 220));
+        if (tab != 0) {
+            snprintf(buf, sizeof(buf), "CUADRADO: ORDEN %s", SORT_LABEL[uiSort[me]]);
+            draw_text(px + 100, fy + 13, 1, buf, C(220, 220, 220));
+        } else {
+            draw_text(px + 100, fy + 13, 1, "ARRIBA/ABAJO: DESPLAZAR", C(220, 220, 220));
+        }
+    } else {
+        snprintf(buf, sizeof(buf), "O CERRAR L1/R1 PESTANA%s%s", tab != 0 ? " []" : "", tab != 0 ? SORT_LABEL[uiSort[me]] : "");
+        draw_text_c(px + pw * 0.5f, py + ph - 10, 1, buf, C(210, 210, 210));
+    }
+}
+
 static void draw_list_panel(int me, float vx, float vy, float vw, float vh) {
     int big = vw >= 500;
     int ts = big ? 2 : 1;
@@ -2948,6 +3333,7 @@ static void draw_lobby_hud(int me, float vx, float vy, float vw, float vh) {
     int big = vw >= 500;
     int ts = big ? 2 : 1;
     char buf[64];
+    if (ui[me] == UI_GLOVES) { draw_glove_shop(me, vx, vy, vw, vh); return; }
     draw_text(vx + 14, vy + 18, ts, CL[curClass].name, C(CL[curClass].r, CL[curClass].g, CL[curClass].b));
     snprintf(buf, sizeof(buf), "%s  B$ %d", name_of(me), PF[me].money);
     draw_text(vx + 14, vy + 18 + (big ? 20 : 12), ts, buf, C(255, 215, 60));
@@ -2956,7 +3342,7 @@ static void draw_lobby_hud(int me, float vx, float vy, float vw, float vh) {
         draw_text(vx + 14, vy + 18 + (big ? 40 : 24), ts, buf, C(120, 255, 160));
     }
 
-    if (ui[me] == UI_GLOVES || ui[me] == UI_ANIMS || ui[me] == UI_BANK) { draw_list_panel(me, vx, vy, vw, vh); return; }
+    if (ui[me] == UI_ANIMS || ui[me] == UI_BANK) { draw_list_panel(me, vx, vy, vw, vh); return; }
     if (ui[me] == UI_PROFILE) { draw_profile_panel(me, vx, vy, vw, vh); return; }
     if (ui[me] == UI_SETTINGS) { draw_settings_panel(me, vx, vy, vw, vh); return; }
 
@@ -3387,7 +3773,7 @@ int main(void) {
             if (pressed[0] & (PAD_CROSS | PAD_CIRCLE)) go_title();
             break;
         case M_LOBBY:
-            lobby_update(dt, t, p, pressed, navy);
+            lobby_update(dt, t, p, pressed, navx, navy);
             break;
         case M_FIGHT:
             layerNow[0] = layer_of(p[0].btn);
