@@ -735,9 +735,11 @@ static const GloveDef GL[N_GLOVES] = {
     {"REAL",     15000, 245, 200,  60, 0.38f, 0.26f, 60},
     {"TITAN",    22000, 250, 250, 255, 0.48f, 0.32f, 60}};
 
-#define N_ANIMS 5
-static const char *ANIM_NAME[N_ANIMS] = {"NINGUNA", "BRAZOS ARRIBA", "BAILE", "GIRO", "SALTO"};
-static const int ANIM_PRICE[N_ANIMS] = {0, 400, 700, 1000, 1500};
+#define N_ANIMS 10
+static const char *ANIM_NAME[N_ANIMS] = {"NINGUNA", "ARRIBA", "BAILE", "GIRO", "SALTO",
+                                         "SALUDO", "FLEXION", "TRIUNFO", "TORNADO", "ROBOT"};
+static const int ANIM_PRICE[N_ANIMS] = {0, 400, 700, 1000, 1500, 800, 1200, 2000, 2600, 3200};
+static const int ANIM_REQ[N_ANIMS] = {1, 1, 1, 1, 1, 1, 10, 20, 40, 60};
 
 // ---- clases (dificultad)
 typedef struct {
@@ -930,6 +932,9 @@ static void draw_boxer_p(const Fighter *b, const FCfg *c, float tr, float tg, fl
     if (celeb && c->anim == 3) yaw += ct * 8.0f;
     if (celeb && c->anim == 4) yoff += fabsf(sinf(ct * 6.0f)) * 0.7f;
     if (celeb && c->anim == 2) yaw += sinf(ct * 5.0f) * 0.5f;
+    if (celeb && c->anim == 7) yoff += fabsf(sinf(ct * 5.0f)) * 0.5f;
+    if (celeb && c->anim == 8) { yaw += ct * 15.0f; yoff += fabsf(sinf(ct * 4.0f)) * 0.3f; }
+    if (celeb && c->anim == 9) yaw += floorf(ct * 2.0f) * PI * 0.5f;
     if (style == 3) yaw += 2.0f * PI * prog;
     float jump = yoff - b->bob;
 
@@ -961,7 +966,24 @@ static void draw_boxer_p(const Fighter *b, const FCfg *c, float tr, float tg, fl
         add_box(ex, headC + yoff + 0.03f, ez, 0.03f, 0.04f, 0.01f, yaw, 20, 20, 24);
     }
 
-    if (celeb && c->anim == 1) {
+    if (celeb && (c->anim == 1 || c->anim == 7)) {
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.05f, torsoC + 1.05f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.05f, torsoC + 1.05f, yoff, skr, skg, skb, gr, gg, gb);
+    } else if (celeb && c->anim == 5) {            // saludo: un brazo arriba moviendose
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.1f + 0.2f * fabsf(sinf(ct * 9.0f)), torsoC + 0.9f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.1f, ayBase, yoff, skr, skg, skb, gr, gg, gb);
+    } else if (celeb && c->anim == 6) {            // flexion: brazos doblados que laten
+        float p = 0.08f * sinf(ct * 8.0f);
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.35f, torsoC + 0.55f + p, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.35f, torsoC + 0.55f - p, yoff, skr, skg, skb, gr, gg, gb);
+    } else if (celeb && c->anim == 8) {            // tornado: brazos abiertos
+        draw_arm(bd, b->x, b->z, yaw, 1, 0.8f, ayBase + 0.05f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, 0.8f, ayBase + 0.05f, yoff, skr, skg, skb, gr, gg, gb);
+    } else if (celeb && c->anim == 9) {            // robot: brazos rigidos que alternan
+        int ph = ((int)(ct * 2.0f)) & 1;
+        draw_arm(bd, b->x, b->z, yaw, 1, ph ? 0.5f : 0.05f, ph ? ayBase : torsoC + 1.05f, yoff, skr, skg, skb, gr, gg, gb);
+        draw_arm(bd, b->x, b->z, yaw, 0, ph ? 0.05f : 0.5f, ph ? torsoC + 1.05f : ayBase, yoff, skr, skg, skb, gr, gg, gb);
+    } else if (celeb && c->anim == 1) {
         draw_arm(bd, b->x, b->z, yaw, 1, 0.05f, torsoC + 1.05f, yoff, skr, skg, skb, gr, gg, gb);
         draw_arm(bd, b->x, b->z, yaw, 0, 0.05f, torsoC + 1.05f, yoff, skr, skg, skb, gr, gg, gb);
     } else if (celeb && c->anim == 2) {
@@ -1381,8 +1403,8 @@ static void draw_lobby(int cls) {
     boxLayer = LY_DECOR;
     add_box(16.0f, 1.25f, 6.0f, 0.75f, 0.06f, 3.05f, 0.0f, pr, pg, pb);
     for (int i = 0; i < N_ANIMS; i++)
-        add_box(16.0f, 1.6f, 3.9f + i * 1.05f, 0.3f, 0.3f, 0.3f, 0.0f,
-                80.0f + i * 35.0f, 90.0f + i * 20.0f, 240.0f - i * 30.0f);
+        add_box(16.0f, 1.5f, 3.3f + i * 0.58f, 0.2f, 0.2f, 0.2f, 0.0f,
+                80.0f + i * 20.0f, 90.0f + i * 14.0f, 240.0f - i * 18.0f);
     add_box(19.1f, shopH * 0.9f, 6.0f, 0.1f, 0.5f, 3.0f, 0.0f, 200, 220, 255);
 
     // banco
@@ -1626,6 +1648,7 @@ static int rewMoney[2], rewXP[2], rewLevel[2], rewStat[2][4];
 static const char *rewSkill[2];
 static int ui[2], uiSel[2], nearZone[2];
 static int uiTab[2], uiSort[2];       // tienda de guantes: pestana y orden
+static float uiPos[2];                 // posicion suave del carrusel de animaciones
 static char uiMsg[2][40];
 static float uiMsgT[2];
 static float camYaw[2];
@@ -2501,10 +2524,16 @@ static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navx, int 
     if (ui[i] == UI_GLOVES) { glove_ui_update(i, pressed, navx, navy); return; }
     int n = ui_count(ui[i]);
     (void)p;
-    if (navy > 0) uiSel[i] = (uiSel[i] + n - 1) % n;
-    if (navy < 0) uiSel[i] = (uiSel[i] + 1) % n;
+    if (ui[i] == UI_ANIMS) {                      // carrusel horizontal sin dar la vuelta
+        if (navx > 0 && uiSel[i] < n - 1) uiSel[i]++;
+        if (navx < 0 && uiSel[i] > 0) uiSel[i]--;
+        uiPos[i] += ((float)uiSel[i] - uiPos[i]) * 0.3f;
+    } else {
+        if (navy > 0) uiSel[i] = (uiSel[i] + n - 1) % n;
+        if (navy < 0) uiSel[i] = (uiSel[i] + 1) % n;
+    }
     if (ui[i] == UI_ANIMS) {
-        F[i].celeb = 1;
+        F[i].celeb = (uiSel[i] != 0);
         F[i].celebT += dt;
         CFG[i].anim = uiSel[i];
     }
@@ -2532,6 +2561,7 @@ static void ui_update(int i, float dt, PadState *p, u32 *pressed, int navx, int 
         sync_cfg(i);
     } else if (ui[i] == UI_ANIMS) {
         if (pf->animOwn & (1u << s)) { pf->animEq = s; ui_msg(i, "EQUIPADO"); }
+        else if (pf->level < ANIM_REQ[s]) ui_msg(i, "NIVEL REQUERIDO");
         else if (pf->money >= ANIM_PRICE[s]) {
             pf->money -= ANIM_PRICE[s];
             pf->animOwn |= (1u << s);
@@ -2627,6 +2657,7 @@ static void lobby_update(float dt, float t, PadState *p, u32 *pressed, int *navx
             } else {
                 ui[i] = (k == Z_GLOVES) ? UI_GLOVES : (k == Z_ANIMS ? UI_ANIMS : UI_BANK);
                 uiSel[i] = (k == Z_ANIMS) ? PF[i].animEq : 0;
+                uiPos[i] = (float)uiSel[i];
                 if (k == Z_GLOVES) { uiTab[i] = 2; uiSort[i] = 0; }
                 uiMsgT[i] = 0;
             }
@@ -3142,6 +3173,182 @@ static void draw_glove_shop(int me, float vx, float vy, float vw, float vh) {
     }
 }
 
+// ================================================================ tienda de animaciones (carrusel)
+static void draw_slant_card(float x, float y, float w, float h, float slant, u64 top, u64 bot) {
+    gsKit_prim_triangle_gouraud(gs, x + slant, y, x + w + slant, y, x + w, y + h, 1, top, top, bot);
+    gsKit_prim_triangle_gouraud(gs, x + slant, y, x + w, y + h, x, y + h, 1, top, bot, bot);
+}
+
+static void draw_slant_outline(float x, float y, float w, float h, float slant, u64 col) {
+    line2d(x + slant, y, x + w + slant, y, col);
+    line2d(x + w + slant, y, x + w, y + h, col);
+    line2d(x + w, y + h, x, y + h, col);
+    line2d(x, y + h, x + slant, y, col);
+}
+
+// mini personaje en pose; tt = tiempo de la animacion (0 = pose fija)
+static void draw_anim_preview(float cx, float cy, float s, int anim, float tt, int dim) {
+    float k = dim ? 0.5f : 1.0f;
+    u64 body = C(cscale(120, k), cscale(205, k), cscale(235, k));
+    u64 dark = C(cscale(35, k), cscale(105, k), cscale(150, k));
+    u64 glove = C(cscale(190, k), cscale(245, k), cscale(255, k));
+    float ws = 1.0f, jump = 0.0f, lean = 0.0f;
+    int armR = 0, armL = 0;               // 0 abajo, 1 arriba, 2 abiertos, 3 doblados, 4 al frente
+    float waveR = 0.0f;
+    switch (anim) {
+    case 1: armR = armL = 1; break;
+    case 2: { float p = sinf(tt * 8.0f); armR = p > 0 ? 1 : 0; armL = p > 0 ? 0 : 1; lean = p * 0.1f; break; }
+    case 3: armR = armL = 2; ws = 0.35f + 0.65f * fabsf(cosf(tt * 6.0f)); break;
+    case 4: armR = armL = 2; jump = fabsf(sinf(tt * 6.0f)) * 0.3f; break;
+    case 5: armR = 1; waveR = sinf(tt * 10.0f) * 0.22f; break;
+    case 6: armR = armL = 3; break;
+    case 7: armR = armL = 1; jump = fabsf(sinf(tt * 5.0f)) * 0.3f; break;
+    case 8: armR = armL = 2; ws = 0.35f + 0.65f * fabsf(cosf(tt * 12.0f)); jump = 0.12f; break;
+    case 9: { int ph = ((int)(tt * 2.0f)) & 1; armR = ph ? 4 : 1; armL = ph ? 1 : 4; break; }
+    default: break;
+    }
+    float oy = -jump * s;
+    float tx = cx + lean * s;
+    // sombra
+    rect(cx - 0.32f * s, cy + 0.92f * s, 0.64f * s, 0.07f * s, C(0, 0, 0));
+    // piernas
+    rect(tx - 0.24f * s * ws, cy + 0.3f * s + oy, 0.22f * s * ws, 0.62f * s, dark);
+    rect(tx + 0.02f * s * ws, cy + 0.3f * s + oy, 0.22f * s * ws, 0.62f * s, dark);
+    // torso y cabeza
+    rect(tx - 0.28f * s * ws, cy - 0.3f * s + oy, 0.56f * s * ws, 0.62f * s, body);
+    rect(tx - 0.16f * s, cy - 0.66f * s + oy, 0.32f * s, 0.32f * s, body);
+    rect(tx - 0.07f * s, cy - 0.55f * s + oy, 0.04f * s, 0.05f * s, dark);
+    rect(tx + 0.03f * s, cy - 0.55f * s + oy, 0.04f * s, 0.05f * s, dark);
+    // brazos (derecho = +, izquierdo = -)
+    for (int side = 0; side < 2; side++) {
+        float sg = side ? 1.0f : -1.0f;
+        int a = side ? armR : armL;
+        float sx = tx + sg * 0.34f * s * ws, sy = cy - 0.24f * s + oy;
+        float aw = 0.16f * s;
+        switch (a) {
+        case 0:
+            rect(sx - aw * 0.5f, sy, aw, 0.5f * s, body);
+            rect(sx - aw * 0.7f, sy + 0.46f * s, aw * 1.4f, 0.2f * s, glove);
+            break;
+        case 1: {
+            float wv = (side ? waveR : 0.0f) * s;
+            rect(sx - aw * 0.5f + wv * 0.4f, sy - 0.5f * s, aw, 0.52f * s, body);
+            rect(sx - aw * 0.7f + wv, sy - 0.66f * s, aw * 1.4f, 0.2f * s, glove);
+            break; }
+        case 2:
+            rect(sg > 0 ? sx : sx - 0.5f * s, sy - aw * 0.5f, 0.5f * s, aw, body);
+            rect(sg > 0 ? sx + 0.46f * s : sx - 0.66f * s, sy - aw * 0.7f, 0.2f * s, aw * 1.4f, glove);
+            break;
+        case 3:
+            rect(sg > 0 ? sx : sx - 0.34f * s, sy - aw * 0.5f, 0.34f * s, aw, body);
+            rect(sx + sg * 0.26f * s - aw * 0.5f, sy - 0.46f * s, aw, 0.5f * s, body);
+            rect(sx + sg * 0.26f * s - aw * 0.7f, sy - 0.62f * s, aw * 1.4f, 0.2f * s, glove);
+            break;
+        default:
+            rect(sx - aw * 0.5f, sy, aw, 0.32f * s, body);
+            rect(sx - aw * 0.95f, sy + 0.24f * s, aw * 1.9f, 0.3f * s, glove);
+            break;
+        }
+    }
+    // arcos de movimiento para giro y tornado
+    if (anim == 3 || anim == 8) {
+        for (int q = 0; q < 4; q++) {
+            float ang = tt * 5.0f + q * PI * 0.5f;
+            rect(cx + cosf(ang) * 0.78f * s - 0.04f * s, cy + 0.2f * s + sinf(ang) * 0.25f * s - 0.04f * s,
+                 0.09f * s, 0.09f * s, C(cscale(150, k), cscale(230, k), cscale(255, k)));
+        }
+    }
+}
+
+static void draw_anim_shop(int me, float vx, float vy, float vw, float vh) {
+    int big = vw >= 500;
+    int ts = big ? 2 : 1;
+    const Profile *pf = &PF[me];
+    float pos = uiPos[me];
+    int sel = uiSel[me];
+    float cw = big ? 92.0f : 62.0f, ch = big ? 150.0f : 104.0f;
+    float slant = big ? 20.0f : 13.0f;
+    float spacing = cw + (big ? 12.0f : 7.0f);
+    float cx0 = vx + vw * 0.5f - cw * 0.5f - slant * 0.5f;
+    float baseY = vy + vh * (big ? 0.50f : 0.47f);
+    char buf[64];
+
+    snprintf(buf, sizeof(buf), "B$ %d", pf->money);
+    draw_text(vx + 14, vy + 14, ts, buf, C(255, 215, 60));
+
+    // orden de dibujo: las mas lejanas primero, la seleccionada al final
+    int order[N_ANIMS], no = 0;
+    for (int i = 0; i < N_ANIMS; i++) {
+        float off = fabsf((float)i - pos);
+        if (off < (big ? 3.4f : 2.4f)) order[no++] = i;
+    }
+    for (int a = 1; a < no; a++) {
+        int kk = order[a], j = a - 1;
+        while (j >= 0 && fabsf((float)order[j] - pos) < fabsf((float)kk - pos)) { order[j + 1] = order[j]; j--; }
+        order[j + 1] = kk;
+    }
+    for (int q = 0; q < no; q++) {
+        int i = order[q];
+        float off = (float)i - pos;
+        float near = 1.0f - fabsf(off);
+        if (near < 0) near = 0;
+        float w = cw + 10.0f * near;
+        float h = ch + 22.0f * near;
+        float x = cx0 + off * spacing - (w - cw) * 0.5f;
+        float bottom = baseY + ch;
+        float y = bottom - h - 10.0f * near;
+        if (x + w + slant < vx || x > vx + vw) continue;
+        int owned = (pf->animOwn & (1u << i)) != 0;
+        int equipped = (pf->animEq == i);
+        int locked = !owned && pf->level < ANIM_REQ[i];
+        u64 top, bot;
+        if (equipped) { top = C(70, 200, 115); bot = C(30, 125, 75); }
+        else if (!owned) { top = C(46, 52, 66); bot = C(28, 32, 44); }
+        else if (near > 0.5f) { top = C(95, 140, 190); bot = C(52, 86, 130); }
+        else { top = C(66, 78, 100); bot = C(40, 48, 66); }
+        draw_slant_card(x, y, w, h, slant, top, bot);
+        draw_anim_preview(x + w * 0.5f + slant * 0.5f, y + h * 0.46f, w * 0.4f, i,
+                          (q == no - 1 && near > 0.6f) ? F[me].celebT : 0.0f, !owned);
+        if (near > 0.6f) draw_slant_outline(x, y, w, h, slant, C(255, 255, 255));
+        if (equipped) {
+            float lw = text_w("EQUIPADO", 1) + 8;
+            rect(x + slant * 0.5f + w * 0.5f - lw * 0.5f, y - 13, lw, 11, C(10, 40, 20));
+            draw_text_c(x + slant * 0.5f + w * 0.5f, y - 11, 1, "EQUIPADO", C(90, 255, 120));
+        }
+        if (!owned) {
+            if (locked) {
+                draw_padlock(x + w * 0.5f + slant * 0.5f, y + h - 26, big ? 5.0f : 4.0f, C(235, 235, 235));
+                snprintf(buf, sizeof(buf), "NIV %d", ANIM_REQ[i]);
+                draw_text_c(x + w * 0.5f + slant * 0.5f, y + h - 14, 1, buf, C(255, 110, 110));
+            } else {
+                snprintf(buf, sizeof(buf), "%d", ANIM_PRICE[i]);
+                draw_text(x + slant * 0.5f + 6, y + 6, 1, buf, C(90, 255, 120));
+            }
+        }
+        // nombre en una etiqueta oscura bajo la tarjeta
+        int sc = ts;
+        if (text_w(ANIM_NAME[i], sc) > (int)w) sc = 1;
+        float tw = text_w(ANIM_NAME[i], sc) + 10;
+        float ly = bottom + 5;
+        rect(x + w * 0.5f - tw * 0.5f, ly, tw, sc * 5 + 6, C(16, 22, 34));
+        draw_text_c(x + w * 0.5f, ly + 3, sc, ANIM_NAME[i], near > 0.5f ? C(255, 255, 255) : C(190, 200, 215));
+    }
+    // flechas
+    if (sel > 0) draw_text(vx + 10, baseY + ch * 0.5f, big ? 4 : 3, "<", C(255, 255, 255));
+    if (sel < N_ANIMS - 1) draw_text(vx + vw - (big ? 28 : 22), baseY + ch * 0.5f, big ? 4 : 3, ">", C(255, 255, 255));
+
+    // estado de la animacion elegida y boton CERRAR
+    float iy = baseY + ch + (big ? 27 : 20);
+    int owned = (pf->animOwn & (1u << sel)) != 0;
+    if (owned) snprintf(buf, sizeof(buf), "%s", pf->animEq == sel ? "EQUIPADO" : "X: EQUIPAR");
+    else if (pf->level < ANIM_REQ[sel]) snprintf(buf, sizeof(buf), "REQUIERE NIVEL %d", ANIM_REQ[sel]);
+    else snprintf(buf, sizeof(buf), "X: COMPRAR POR %d B$", ANIM_PRICE[sel]);
+    draw_text_c(vx + vw * 0.5f, iy, ts, buf, owned ? C(150, 220, 255) : (pf->level < ANIM_REQ[sel] ? C(255, 110, 110) : C(90, 255, 120)));
+    if (uiMsgT[me] > 0) draw_text_c(vx + vw * 0.5f, baseY - (big ? 34 : 26), ts, uiMsg[me], C(255, 230, 90));
+    float bw = big ? 120.0f : 84.0f;
+    draw_btn(vx + vw * 0.5f - bw * 0.5f, vy + vh - (big ? 34 : 24), bw, big ? 22.0f : 16.0f, "O: CERRAR", 1, 150, 150, 160, 1);
+}
+
 static void draw_list_panel(int me, float vx, float vy, float vw, float vh) {
     int big = vw >= 500;
     int ts = big ? 2 : 1;
@@ -3334,6 +3541,7 @@ static void draw_lobby_hud(int me, float vx, float vy, float vw, float vh) {
     int ts = big ? 2 : 1;
     char buf[64];
     if (ui[me] == UI_GLOVES) { draw_glove_shop(me, vx, vy, vw, vh); return; }
+    if (ui[me] == UI_ANIMS) { draw_anim_shop(me, vx, vy, vw, vh); return; }
     draw_text(vx + 14, vy + 18, ts, CL[curClass].name, C(CL[curClass].r, CL[curClass].g, CL[curClass].b));
     snprintf(buf, sizeof(buf), "%s  B$ %d", name_of(me), PF[me].money);
     draw_text(vx + 14, vy + 18 + (big ? 20 : 12), ts, buf, C(255, 215, 60));
@@ -3342,7 +3550,7 @@ static void draw_lobby_hud(int me, float vx, float vy, float vw, float vh) {
         draw_text(vx + 14, vy + 18 + (big ? 40 : 24), ts, buf, C(120, 255, 160));
     }
 
-    if (ui[me] == UI_ANIMS || ui[me] == UI_BANK) { draw_list_panel(me, vx, vy, vw, vh); return; }
+    if (ui[me] == UI_BANK) { draw_list_panel(me, vx, vy, vw, vh); return; }
     if (ui[me] == UI_PROFILE) { draw_profile_panel(me, vx, vy, vw, vh); return; }
     if (ui[me] == UI_SETTINGS) { draw_settings_panel(me, vx, vy, vw, vh); return; }
 
@@ -3426,7 +3634,10 @@ static void render_view(int me, int vx, int vy, int vw, int vh) {
         Fighter *a = &F[me];
         float cyaw = camYaw[me];
         V3 pos, target;
-        if (ui[me] == UI_SETTINGS) {      // camara cerca para ver el cuerpo
+        if (ui[me] == UI_ANIMS) {         // camara cerca; el personaje queda arriba para ver la animacion
+            pos = v3(a->x - sinf(cyaw) * 5.8f, 2.4f, a->z - cosf(cyaw) * 5.8f);
+            target = v3(a->x, -0.15f, a->z);
+        } else if (ui[me] == UI_SETTINGS) {      // camara cerca para ver el cuerpo
             pos = v3(a->x - sinf(cyaw) * 4.8f, 2.1f, a->z - cosf(cyaw) * 4.8f);
             target = v3(a->x + cosf(cyaw) * 1.1f, 1.25f, a->z - sinf(cyaw) * 1.1f);
         } else {
