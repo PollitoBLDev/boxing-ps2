@@ -848,6 +848,7 @@ typedef struct {
 
 enum { M_TITLE, M_CLASSES, M_TUTORIAL, M_LOBBY, M_FIGHT };
 static int twoPlayer;
+static int titleStage = 0;     // 0 pantalla de inicio, 1 menu principal
 static int audioMode = 2;     // 0 sin audio, 1 modo BIOS, 2 modo ALT (se guarda en la partida)
 enum { ST_COUNT, ST_FIGHT, ST_RNDEND, ST_MATCHEND };
 static int mode, curClass;
@@ -3698,59 +3699,248 @@ static void full_view(void) {
 static void title_scene_init(void) {
     nF = 2;
     practice = 0;
+    royale = 0;
     for (int i = 0; i < 2; i++) {
         memset(&F[i], 0, sizeof(F[i]));
         F[i].atk = -1;
         F[i].hp = F[i].hpMax = 100.0f;
-        F[i].z = i == 0 ? -1.3f : 1.3f;
-        F[i].yaw = i == 0 ? 0.0f : PI;
         sync_cfg(i);
     }
+    F[0].x = 0.9f; F[0].z = 0.0f; F[0].yaw = PI; F[0].guard = 1;           // boxeador de frente, en guardia
+    F[1].x = -2.6f; F[1].z = 3.4f; F[1].yaw = PI; F[1].guard = 1;
     CFG[1].gr = 40; CFG[1].gg = 90; CFG[1].gb = 230;
     CFG[1].body = 1;
 }
 
-#define TITLE_ITEMS 6
+#define TITLE_ITEMS 7
 static const char *AUDIO_LABEL[3] = {"AUDIO: NO", "AUDIO: BIOS", "AUDIO: ALT"};
 
-static void render_title(float t) {
+static const char *TIPS[] = {
+    "R1 MANTENIDO ACTIVA LA GUARDIA DESDE EL NIVEL 1",
+    "L1 + CUADRADO USA EL SPAMMER AL LLEGAR AL NIVEL 10",
+    "CADA VICTORIA TE DA 300 B$",
+    "LAS CLASES B, A Y S SE ABREN EN LOS NIVELES 20, 40 Y 60",
+    "EL ROYALE ES UN TODOS CONTRA TODOS DE 6 LUCHADORES",
+    "LOS GUANTES DE CLASE S SON LOS MAS RAPIDOS Y FUERTES",
+    "GUARDA TU PROGRESO EN EL BANCO O EN ESTE MENU",
+    "EL BANCO DA 10% DE INTERES DESPUES DE CADA PELEA",
+    "PRACTICA TODAS LAS HABILIDADES EN EL ENTRENAMIENTO",
+    "START CON UN SEGUNDO CONTROL ACTIVA EL MODO 2 JUGADORES"};
+#define N_TIPS ((int)(sizeof(TIPS) / sizeof(TIPS[0])))
+
+// texto inclinado (cursiva) con borde: para el logo y los titulos
+static void draw_glyph_it(float x, float y, int sc, const char *g, u64 col, float shear) {
+    for (int r = 0; r < 5; r++) {
+        float sh = (4 - r) * sc * shear;
+        int c = 0;
+        while (c < 3) {
+            if (g[r * 3 + c] == '1') {
+                int s = c;
+                while (c < 3 && g[r * 3 + c] == '1') c++;
+                rect(x + s * sc + sh, y + r * sc, (c - s) * sc, sc, col);
+            } else {
+                c++;
+            }
+        }
+    }
+}
+
+static void draw_text_it(float x, float y, int sc, const char *s, u64 col, float shear) {
+    float px = x;
+    for (const char *p = s; *p; p++) {
+        const char *g = glyph_for(*p);
+        if (g) draw_glyph_it(px, y, sc, g, col, shear);
+        px += 4 * sc;
+    }
+}
+
+static void logo_line(float x, float y, int sc, const char *s) {
+    float o = sc * 0.35f;
+    draw_text_it(x + sc * 0.6f, y + sc * 0.9f, sc, s, C(55, 0, 8), 0.4f);       // relieve
+    draw_text_it(x - o, y, sc, s, C(20, 0, 5), 0.4f);
+    draw_text_it(x + o, y, sc, s, C(20, 0, 5), 0.4f);
+    draw_text_it(x, y - o, sc, s, C(20, 0, 5), 0.4f);
+    draw_text_it(x, y + o, sc, s, C(20, 0, 5), 0.4f);
+    draw_text_it(x, y, sc, s, C(225, 30, 42), 0.4f);
+}
+
+static void draw_logo(float cx, float y, int sc) {
+    float w = text_w("BOXING", sc);
+    logo_line(cx - w * 0.5f - sc * 2, y, sc, "BOXING");
+    logo_line(cx - w * 0.5f + sc * 6, y + sc * 7, sc, "LEAGUE");
+}
+
+// pelotitas doradas (hexagonos) que flotan por la pantalla
+static void draw_particles(float t, float W, float H) {
+    for (int k = 0; k < 22; k++) {
+        float spd = 12.0f + (k % 7) * 5.0f;
+        float x = fmodf(k * 61.0f + 23.0f, W) + sinf(t * 0.6f + k) * 14.0f;
+        float y = H - fmodf(t * spd + k * 47.0f, H + 40.0f) + 10.0f;
+        float r = 4.0f + (k % 4) * 2.2f;
+        float cx = x, cy = y;
+        u64 inner = C(255, 225, 110), outer = C(215, 150, 25);
+        for (int q = 0; q < 6; q++) {
+            float a0 = q * PI / 3.0f + 0.3f, a1 = (q + 1) * PI / 3.0f + 0.3f;
+            gsKit_prim_triangle_gouraud(gs, cx, cy, cx + cosf(a0) * r, cy + sinf(a0) * r,
+                                        cx + cosf(a1) * r, cy + sinf(a1) * r, 1, inner, outer, outer);
+        }
+    }
+}
+
+static void draw_slant_bar(float x, float y, float w, float h, float slant, u64 col) {
+    gsKit_prim_triangle_gouraud(gs, x + slant, y, x + w + slant, y, x + w, y + h, 1, col, col, col);
+    gsKit_prim_triangle_gouraud(gs, x + slant, y, x + w, y + h, x, y + h, 1, col, col, col);
+}
+
+// ring del menu: lona rosada, cuerdas rojas
+static void draw_menu_ring(void) {
+    for (int i = -6; i < 6; i++) {
+        for (int j = -6; j < 6; j++) {
+            int alt = (i + j) & 1;
+            push_quad(v3(i, 0, j), v3(i + 1, 0, j), v3(i + 1, 0, j + 1), v3(i, 0, j + 1),
+                      alt ? 246.0f : 238.0f, alt ? 226.0f : 214.0f, alt ? 232.0f : 224.0f, 1.0f, LY_FLOOR);
+        }
+    }
+    boxLayer = LY_OBJ;
+    float px[4] = {-RING_HALF, RING_HALF, RING_HALF, -RING_HALF};
+    float pz[4] = {-RING_HALF, -RING_HALF, RING_HALF, RING_HALF};
+    for (int i = 0; i < 4; i++) {
+        add_box(px[i], 1.2f, pz[i], 0.2f, 1.2f, 0.2f, 0.0f, 230, 170, 185);
+        for (int r = 0; r < 3; r++) {
+            int n = (i + 1) & 3;
+            float hy = 0.8f + r * 0.5f;
+            float mx = (px[i] + px[n]) * 0.5f, mz = (pz[i] + pz[n]) * 0.5f;
+            if (px[i] == px[n]) add_box(mx, hy, mz, 0.05f, 0.05f, fabsf(pz[n] - pz[i]) * 0.5f, 0.0f, 205, 25, 38);
+            else add_box(mx, hy, mz, fabsf(px[n] - px[i]) * 0.5f, 0.05f, 0.05f, 0.0f, 205, 25, 38);
+        }
+    }
+}
+
+static void menu_background(float t, int splash) {
     full_view();
-    float W = (float)gs->Width, H = (float)gs->Height;
-    float ang = t * 0.25f;
-    cam_setup(v3(sinf(ang) * 11.0f, 4.5f, cosf(ang) * 11.0f), v3(0, 1.2f, 0));
+    float a = sinf(t * 0.25f) * 0.4f;
+    if (splash) cam_setup(v3(sinf(a) * 1.2f, 2.2f, -5.7f), v3(0.4f, 1.5f, 0));
+    else cam_setup(v3(sinf(a) * 1.8f, 2.0f, -5.4f), v3(-1.45f, 1.35f, 0));
     F[0].bob = sinf(t * 3.0f) * 0.03f;
     F[1].bob = sinf(t * 3.0f + 1.0f) * 0.03f;
     boxLayer = LY_OBJ;
-    draw_ring(0);
+    draw_menu_ring();
     draw_boxer(0, 235, 235, 235);
     draw_boxer(1, 200, 40, 40);
     flush_items();
     gsKit_queue_exec(gs);
+}
 
-    u64 cTop = C(235, 60, 50), cBot = C(255, 150, 40);
-    gsKit_prim_triangle_gouraud(gs, 0, 0, 340, 0, 290, H, 1, cTop, cTop, cBot);
-    gsKit_prim_triangle_gouraud(gs, 0, 0, 290, H, 0, H, 1, cTop, cBot, cBot);
-    draw_text(24, 30, 5, "GAME MENU", C(255, 255, 255));
-    const char *items[TITLE_ITEMS] = {"CLASSES", "ENTRENAMIENTO", "TUTORIAL", "GUARDAR", "CARGAR",
+static void draw_tip_bar(float t, float W, float H) {
+    rect(0, H - 26, W, 26, C(232, 118, 24));
+    rect(0, H - 26, W, 2, C(255, 160, 60));
+    int tip = ((int)(t / 4.0f)) % N_TIPS;
+    draw_text_c(W * 0.5f, H - 20, 2, TIPS[tip], C(255, 255, 255));
+}
+
+static void render_title(float t) {
+    float W = (float)gs->Width, H = (float)gs->Height;
+    char buf[64];
+
+    if (titleStage == 0) {                         // ---- pantalla de inicio
+        menu_background(t, 1);
+        draw_particles(t, W, H);
+        draw_logo(W * 0.5f, H * 0.2f, 9);
+        gsKit_queue_exec(gs);
+        float by = H * 0.74f;
+        rect(0, by, W, 26, C(86, 70, 82));
+        rect(0, by, W, 1, C(150, 135, 148));
+        rect(0, by + 25, W, 1, C(150, 135, 148));
+        float tw1 = text_w("PRESIONA", 2), tw2 = text_w("PARA EMPEZAR", 2), kw = text_w("START", 2) + 16;
+        float total = tw1 + kw + tw2 + 28;
+        float x0 = W * 0.5f - total * 0.5f;
+        draw_text(x0, by + 8, 2, "PRESIONA", C(235, 225, 232));
+        rect(x0 + tw1 + 6, by + 2, kw + 4, 22, C(255, 255, 255));
+        rect(x0 + tw1 + 8, by + 4, kw, 18, C(70, 56, 68));
+        draw_text(x0 + tw1 + 16, by + 8, 2, "START", C(255, 255, 255));
+        draw_text(x0 + tw1 + kw + 22, by + 8, 2, "PARA EMPEZAR", C(235, 225, 232));
+        draw_tip_bar(t, W, H);
+        gsKit_queue_exec(gs);
+        return;
+    }
+
+    // ---- GAME MENU
+    menu_background(t, 0);
+    draw_particles(t, W, H);
+
+    // panel izquierdo inclinado naranja y rojo
+    u64 cRedL = C(225, 45, 50), cRedD = C(165, 25, 40), cOrg = C(255, 150, 45), cOrgD = C(238, 110, 30);
+    float topY = 60.0f, botY = H - 26.0f;
+    float edgeTop = 298.0f, edgeBot = 212.0f;
+    gsKit_prim_triangle_gouraud(gs, 0, topY, edgeTop, topY, edgeBot, botY, 1, cRedD, cOrgD, cOrg);
+    gsKit_prim_triangle_gouraud(gs, 0, topY, edgeBot, botY, 0, botY, 1, cRedD, cOrg, cRedL);
+    // franja clara en el borde derecho
+    gsKit_prim_triangle_gouraud(gs, edgeTop, topY, edgeTop + 22, topY, edgeBot + 22, botY, 1, cOrg, cOrg, cOrgD);
+    gsKit_prim_triangle_gouraud(gs, edgeTop, topY, edgeBot + 22, botY, edgeBot, botY, 1, cOrg, cOrgD, cOrgD);
+    // cabecera "GAME MENU"
+    gsKit_prim_triangle_gouraud(gs, 0, 0, 318, 0, 296, topY, 1, cRedD, cRedL, cRedL);
+    gsKit_prim_triangle_gouraud(gs, 0, 0, 296, topY, 0, topY, 1, cRedD, cRedL, cRedD);
+    gsKit_prim_triangle_gouraud(gs, 318, 0, 356, 0, 334, topY, 1, cOrg, cOrgD, cOrg);
+    gsKit_prim_triangle_gouraud(gs, 318, 0, 334, topY, 296, topY, 1, cOrg, cOrg, cRedL);
+    draw_text_it(16, 14, 5, "GAME MENU", C(0, 0, 0), 0.4f);
+    draw_text_it(14, 12, 5, "GAME MENU", C(255, 255, 255), 0.4f);
+
+    // opciones
+    const char *items[TITLE_ITEMS] = {"CLASSES", "ROYALE", "ENTRENAR", "TUTORIAL", "GUARDAR", "CARGAR",
                                       AUDIO_LABEL[audioMode % 3]};
     for (int i = 0; i < TITLE_ITEMS; i++) {
-        float y = 94.0f + i * 44.0f;
+        float y = 84.0f + i * 44.0f;
+        float u = (y + 18.0f - topY) / (botY - topY);
+        float edge = edgeTop + (edgeBot - edgeTop) * u;
+        float right = edge - 26.0f;
         int sc = 3;
         if (i == menuSel) {
-            rect(14, y - 7, 266, 38, C(255, 255, 255));
-            draw_text(270 - text_w(items[i], sc), y, sc, items[i], C(220, 40, 40));
+            draw_slant_bar(right - text_w(items[i], sc) - 34, y - 6, text_w(items[i], sc) + 66, 36, 12, C(12, 8, 12));
+            draw_slant_bar(right + 22, y - 6, 8, 36, 12, C(255, 170, 70));
+            draw_text(right - text_w(items[i], sc), y + 2, sc, items[i], C(255, 255, 255));
         } else {
-            draw_text(270 - text_w(items[i], sc), y, sc, items[i], C(255, 255, 255));
+            draw_slant_bar(right + 12, y, 6, 26, 8, C(255, 185, 95));
+            draw_text(right - text_w(items[i], sc), y + 2, sc, items[i], C(255, 245, 235));
         }
     }
-    draw_text(370, 50, 6, "BOXING", C(255, 255, 255));
-    draw_text(370, 100, 6, "LEAGUE", C(255, 60, 60));
-    rect(0, H - 46, W, 46, C(255, 140, 30));
-    char buf[64];
-    snprintf(buf, sizeof(buf), "X: ELEGIR   START: JUGADOR 2 (%s)", twoPlayer ? "SI" : "NO");
-    draw_text_c(W * 0.5f, H - 32, 2, buf, C(255, 255, 255));
-    if (msgT > 0) draw_text_c(W * 0.5f, H - 78, 2, "CONECTA OTRO CONTROL", C(255, 255, 120));
-    if (saveMsgT > 0) draw_text_c(W * 0.5f + 60, H - 106, 2, saveMsg, C(255, 255, 255));
+    snprintf(buf, sizeof(buf), "START: JUGADOR 2 (%s)", twoPlayer ? "SI" : "NO");
+    draw_text(12, H - 46, 1, buf, C(255, 235, 215));
+    draw_text(12, H - 36, 1, "O: VOLVER A LA PANTALLA DE INICIO", C(255, 225, 200));
+
+    // logo pequeno arriba a la derecha
+    draw_text_it(W - 226, 14, 3, "BOXING", C(55, 0, 8), 0.4f);
+    logo_line(W - 220, 12, 3, "BOXING");
+    logo_line(W - 196, 34, 3, "LEAGUE");
+    gsKit_queue_exec(gs);
+
+    // panel de informacion segun la opcion elegida
+    static const char *infoTitle[TITLE_ITEMS] = {"CLASSES", "MODO ROYALE", "ENTRENAMIENTO", "TUTORIAL", "GUARDAR", "CARGAR", "AUDIO"};
+    float px = 346.0f, pw = 280.0f, py = 118.0f, ph = 186.0f;
+    draw_slant_bar(px + 4, py - 34, pw, 36, 16, C(238, 130, 32));
+    draw_text(px + pw + 4 - text_w(infoTitle[menuSel], 2) - 4, py - 25, 2, infoTitle[menuSel], C(255, 255, 255));
+    gsKit_prim_triangle_gouraud(gs, px + 16, py + 4, px + pw + 16, py + 4, px + pw, py + ph, 1, C(78, 70, 110), C(78, 70, 110), C(44, 38, 70));
+    gsKit_prim_triangle_gouraud(gs, px + 16, py + 4, px + pw, py + ph, px, py + ph, 1, C(78, 70, 110), C(44, 38, 70), C(44, 38, 70));
+    static const char *infoLines[TITLE_ITEMS][4] = {
+        {"ELIGE ENTRE LAS CLASES", "C, B, A Y S.", "CADA UNA ES MAS DIFICIL", "Y SE ABRE CON NIVEL."},
+        {"6 LUCHADORES EN EL RING", "TODOS CONTRA TODOS.", "GANA EL ULTIMO EN PIE", "Y RECIBE 300 B$."},
+        {"PRACTICA CON TODAS LAS", "HABILIDADES Y ENERGIA", "INFINITA CONTRA UN", "MANIQUI."},
+        {"CONTROLES Y HABILIDADES", "DEL JUEGO.", "", ""},
+        {"GUARDA NIVEL, DINERO,", "GUANTES, ANIMACIONES", "E HISTORIAL EN LA", "MEMORY CARD."},
+        {"CARGA TU ULTIMA", "PARTIDA GUARDADA.", "", ""},
+        {"CAMBIA EL MODO DE AUDIO", "(ALT, BIOS O NO).", "REINICIA EL JUEGO PARA", "APLICARLO."}};
+    for (int k = 0; k < 4; k++)
+        if (infoLines[menuSel][k][0]) draw_text(px + 34 - k * 4.0f + 8, py + 22 + k * 22, 2, infoLines[menuSel][k], C(240, 236, 250));
+    // boton de accion
+    {
+        float bw = 130.0f, bx = px + pw - bw - 16, byy = py + ph - 36;
+        const char *lab = (menuSel == 6) ? "X: CAMBIAR" : ((menuSel == 4) ? "X: GUARDAR" : ((menuSel == 5) ? "X: CARGAR" : "X: ELEGIR"));
+        rect(bx - 1, byy - 1, bw + 2, 26, C(255, 255, 255));
+        rect(bx, byy, bw, 24, C(60, 54, 88));
+        draw_text_c(bx + bw * 0.5f, byy + 7, 2, lab, C(255, 255, 255));
+    }
+    if (msgT > 0) draw_text_c(px + pw * 0.5f + 8, py + ph + 14, 1, "CONECTA OTRO CONTROL", C(255, 255, 140));
+    if (saveMsgT > 0) draw_text_c(px + pw * 0.5f + 8, py + ph + 26, 1, saveMsg, C(255, 255, 255));
+    draw_tip_bar(t, W, H);
     gsKit_queue_exec(gs);
 }
 
@@ -3834,11 +4024,12 @@ static void show_status(const char *a, const char *b) {
 // ================================================================ main
 static void go_title(void) {
     mode = M_TITLE;
+    titleStage = 1;
     title_scene_init();
 }
 
 static void leave_fight(void) {
-    if (practice && practiceFrom != M_LOBBY) go_title();
+    if (practiceFrom != M_LOBBY) go_title();
     else enter_lobby(0);
 }
 
@@ -3924,7 +4115,9 @@ int main(void) {
         if (anyPressed & PAD_START) {
             if (mode == M_FIGHT) {
                 if (practice) dummyAttacks = !dummyAttacks;
-                else if (state == ST_MATCHEND) enter_lobby(0);
+                else if (state == ST_MATCHEND) leave_fight();
+            } else if (mode == M_TITLE && titleStage == 0) {
+                titleStage = 1;
             } else if (mode != M_TUTORIAL) {
                 if (twoPlayer) {
                     twoPlayer = 0;
@@ -3953,15 +4146,21 @@ int main(void) {
 
         switch (mode) {
         case M_TITLE:
+            if (titleStage == 0) {
+                if (pressed[0] & PAD_CROSS) titleStage = 1;
+                break;
+            }
             if (navy[0] > 0) menuSel = (menuSel + TITLE_ITEMS - 1) % TITLE_ITEMS;
             if (navy[0] < 0) menuSel = (menuSel + 1) % TITLE_ITEMS;
+            if (pressed[0] & PAD_CIRCLE) titleStage = 0;
             if (pressed[0] & PAD_CROSS) {
                 if (menuSel == 0) mode = M_CLASSES;
-                else if (menuSel == 1) start_match(2, M_TITLE);
-                else if (menuSel == 2) mode = M_TUTORIAL;
-                else if (menuSel == 3) set_save_msg(save_game() ? "PROGRESO GUARDADO" : "NO SE PUDO GUARDAR");
-                else if (menuSel == 4) set_save_msg(load_game() ? "PROGRESO CARGADO" : "NO HAY PARTIDA GUARDADA");
-                else if (menuSel == 5) {
+                else if (menuSel == 1) start_match(3, M_TITLE);
+                else if (menuSel == 2) start_match(2, M_TITLE);
+                else if (menuSel == 3) mode = M_TUTORIAL;
+                else if (menuSel == 4) set_save_msg(save_game() ? "PROGRESO GUARDADO" : "NO SE PUDO GUARDAR");
+                else if (menuSel == 5) set_save_msg(load_game() ? "PROGRESO CARGADO" : "NO HAY PARTIDA GUARDADA");
+                else if (menuSel == 6) {
                     audioMode = (audioMode + 2) % 3;     // 2 ALT -> 1 BIOS -> 0 NO -> 2 ALT
                     save_game();
                     set_save_msg("REINICIA EL JUEGO PARA APLICAR");
