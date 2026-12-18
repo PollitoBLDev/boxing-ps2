@@ -829,6 +829,7 @@ typedef struct {
     float celebT;
     float walk, moveAmt;   // animacion de pies/brazos al caminar
     int stepPhase;         // para el sonido de las pisadas
+    int introGuard;        // pose de guardia durante la intro de la pelea
 } Fighter;
 
 typedef struct {
@@ -850,7 +851,7 @@ enum { M_TITLE, M_CLASSES, M_TUTORIAL, M_LOBBY, M_FIGHT };
 static int twoPlayer;
 static int titleStage = 0;     // 0 pantalla de inicio, 1 menu principal
 static int audioMode = 2;     // 0 sin audio, 1 modo BIOS, 2 modo ALT (se guarda en la partida)
-enum { ST_COUNT, ST_FIGHT, ST_RNDEND, ST_MATCHEND };
+enum { ST_COUNT, ST_FIGHT, ST_RNDEND, ST_MATCHEND, ST_INTRO };
 static int mode, curClass;
 
 #define MAXF 6
@@ -863,6 +864,10 @@ static int tgt[MAXF];         // a quien ataca cada luchador (el enemigo mas cer
 static int teamWins[2];
 static int practice = 0;      // modo entrenamiento
 static int royale = 0;        // modo royale: 6 luchadores, todos contra todos
+// intro de la pelea: una toma por luchador (-1 = pantalla VS)
+static int introN, introIdx;
+static int introOrder[8];
+static float introDur[8], introT;
 static int placeOf[MAXF];     // puesto final de cada luchador en el royale
 static int deadFlag[MAXF];
 static int aliveCount;
@@ -993,7 +998,7 @@ static void draw_boxer_p(const Fighter *b, const FCfg *c, float tr, float tg, fl
     } else if (celeb) {
         draw_arm(bd, b->x, b->z, yaw, 1, 0.3f, torsoC + 0.55f, yoff, skr, skg, skb, gr, gg, gb);
         draw_arm(bd, b->x, b->z, yaw, 0, 0.3f, torsoC + 0.55f, yoff, skr, skg, skb, gr, gg, gb);
-    } else if (b->guard || style == 4) {
+    } else if (b->guard || style == 4 || b->introGuard) {
         draw_arm(bd, b->x, b->z, yaw, 1, 0.15f, torsoC + 0.55f, yoff, skr, skg, skb, gr, gg, gb);
         draw_arm(bd, b->x, b->z, yaw, 0, 0.15f, torsoC + 0.55f, yoff, skr, skg, skb, gr, gg, gb);
     } else if (style == 3) {
@@ -1692,7 +1697,7 @@ static void set_cpu_cfg(int i, int cls) {
     CFG[i].dmgMul = c->dmg;
     CFG[i].hpMax = c->hp;
     CFG[i].gr = c->r; CFG[i].gg = c->g; CFG[i].gb = c->b;
-    CFG[i].anim = 0;
+    CFG[i].anim = 1 + ((i * 2 + cls * 3) % 9);      // animacion de intro del rival
     CFG[i].cpu = 1;
     CFG[i].body = i & 1;
     CFG[i].aiDelay = c->delay;
@@ -1867,6 +1872,42 @@ static void reset_match(void) {
     reset_round();
 }
 
+// ---- intro de la pelea: cada luchador hace su animacion con su tarjeta de nivel, luego VS y la cuenta
+static void intro_clear_poses(void) {
+    for (int i = 0; i < MAXF; i++) { F[i].celeb = 0; F[i].introGuard = 0; }
+}
+
+static void intro_start_shot(int k) {
+    intro_clear_poses();
+    int idx = introOrder[k];
+    if (idx < 0) return;
+    F[idx].celebT = 0;
+    if (CFG[idx].anim == 0) F[idx].introGuard = 1;
+    else F[idx].celeb = 1;
+}
+
+static void begin_intro(void) {
+    introN = 0;
+    float shot = nF == 2 ? 2.4f : (nF == 4 ? 1.3f : 1.0f);
+    if (royale) {
+        for (int i = 0; i < nF; i++) { introOrder[introN] = i; introDur[introN++] = shot; }
+    } else {
+        for (int i = 0; i < nF; i++) if (teamOf[i] == 0) { introOrder[introN] = i; introDur[introN++] = shot; }
+        introOrder[introN] = -1; introDur[introN++] = 1.1f;
+        for (int i = 0; i < nF; i++) if (teamOf[i] == 1) { introOrder[introN] = i; introDur[introN++] = shot; }
+    }
+    introIdx = 0;
+    introT = 0;
+    state = ST_INTRO;
+    intro_start_shot(0);
+}
+
+static void intro_finish(void) {
+    intro_clear_poses();
+    state = ST_COUNT;
+    stT = 3.0f;
+}
+
 // kind: 0 = 1v1, 1 = 2v2, 2 = entrenamiento, 3 = royale (6 jugadores, todos contra todos)
 static void start_match(int kind, int from) {
     practice = (kind == 2);
@@ -1920,6 +1961,7 @@ static void start_match(int kind, int from) {
     rewSkill[0] = rewSkill[1] = NULL;
     reset_match();
     if (practice) { state = ST_FIGHT; roundTime = 999.0f; }
+    else begin_intro();
 }
 
 static void enter_lobby(int fresh) {
@@ -2369,6 +2411,16 @@ static void game_step(float dt, float t, PadState *p, u32 *pressed) {
     }
 
     switch (state) {
+    case ST_INTRO:
+        introT += dt;
+        if (((pressed[0] | pressed[1]) & PAD_CROSS) && (introIdx > 0 || introT > 0.8f)) { intro_finish(); break; }   // X salta la intro (sin saltarla por accidente al entrar)
+        if (introT >= introDur[introIdx]) {
+            introIdx++;
+            introT = 0;
+            if (introIdx >= introN) intro_finish();
+            else intro_start_shot(introIdx);
+        }
+        break;
     case ST_COUNT:
         stT -= dt;
         if (stT <= 0) {
@@ -2700,7 +2752,77 @@ static void draw_slot(float x, float y, float w, int icon, const char *label, in
                 (ready || active) ? C(240, 240, 240) : C(130, 130, 130));
 }
 
+// ================================================================ intro de la pelea
+static const char *rank_title(int lv) {
+    if (lv < 5) return "NOVATO";
+    if (lv < 15) return "PRINCIPIANTE";
+    if (lv < 30) return "AFICIONADO";
+    if (lv < 50) return "COMPETIDOR";
+    if (lv < 80) return "VETERANO";
+    return "LEYENDA";
+}
+
+// texto con borde grueso (numeros de la cuenta, "VS", "GO!")
+static void draw_text_outline_c(float cx, float y, int sc, const char *s, u64 fill, u64 edge) {
+    float o = sc > 3 ? sc * 0.28f : 1.0f;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            if (dx || dy) draw_text_c(cx + dx * o, y + dy * o, sc, s, edge);
+    draw_text_c(cx, y, sc, s, fill);
+}
+
+static void draw_intro_overlay(int me, float vx, float vy, float vw, float vh) {
+    (void)me;
+    int big = vw >= 500;
+    int ts = big ? 2 : 1;
+    float bar = big ? 34.0f : 22.0f;
+    rect(vx, vy, vw, bar, C(0, 0, 0));
+    rect(vx, vy + vh - bar, vw, bar, C(0, 0, 0));
+    int idx = introOrder[introIdx];
+    if (idx < 0) {
+        draw_text_outline_c(vx + vw * 0.5f, vy + vh * 0.34f, big ? 16 : 11, "VS", C(235, 25, 35), C(255, 255, 255));
+        return;
+    }
+    float sx, sy, d;
+    int ok = project_point(v3(F[idx].x, 2.55f, F[idx].z), &sx, &sy, &d);
+    float cw = big ? 176.0f : 124.0f, ch = big ? 112.0f : 84.0f;
+    float x = vx + vw - cw - 20.0f, y = vy + vh * 0.3f;
+    if (ok) { x = sx + 38.0f; y = sy - ch * 0.5f; }
+    x = clampf(x, vx + 8.0f, vx + vw - cw - 8.0f);
+    y = clampf(y, vy + bar + (big ? 26.0f : 18.0f), vy + vh - bar - ch - 6.0f);
+    if (ok) line2d(sx + 4, sy + 6, x, y + ch * 0.5f, C(255, 255, 255));
+    draw_text(x, y - (big ? 20.0f : 14.0f), ts, fname[idx], C(255, 255, 255));
+    rect(x - 2, y - 2, cw + 4, ch + 4, C(255, 255, 255));
+    rect(x, y, cw, ch, C(22, 24, 34));
+    float hh = big ? 26.0f : 18.0f;
+    rect(x, y, cw, hh, C(235, 120, 28));
+    int human = is_human(idx);
+    int lv = human ? PF[idx].level : CFG[idx].level;
+    char buf[40];
+    snprintf(buf, sizeof(buf), "NIVEL %d", lv);
+    draw_text(x + 8, y + (big ? 6.0f : 4.0f), ts, buf, C(255, 255, 255));
+    rect(x + cw - (big ? 34.0f : 26.0f), y + 3, big ? 28.0f : 22.0f, hh - 6, C(255, 255, 255));
+    draw_text_c(x + cw - (big ? 20.0f : 15.0f), y + (big ? 7.0f : 5.0f), ts == 2 ? 2 : 1, "BL", C(235, 90, 25));
+    draw_text(x + 8, y + hh + 4, ts == 2 ? 1 : 1, human ? rank_title(lv) : CL[curClass].name, C(210, 214, 226));
+    static const char *lab[4] = {"STR", "SPD", "DEX", "END"};
+    static const int col[4][3] = {{235, 80, 90}, {80, 120, 255}, {250, 200, 60}, {80, 220, 120}};
+    float rh = big ? 12.0f : 9.0f;
+    float ry = y + hh + (big ? 20.0f : 15.0f);
+    for (int k = 0; k < 4; k++) {
+        int sv = human ? PF[idx].stat[k] : (int)clampf((float)(lv * 2 + k * 4 - 6), 1.0f, 100.0f);
+        float yy = ry + k * (rh + 2);
+        float bw = cw - 16;
+        rect(x + 8, yy, bw, rh, C(col[k][0] / 5, col[k][1] / 5, col[k][2] / 5));
+        float fw = bw * clampf(sv / 100.0f, 0.0f, 1.0f);
+        if (fw >= 1.0f) rect(x + 8, yy, fw, rh, C(col[k][0], col[k][1], col[k][2]));
+        draw_text(x + 11, yy + (rh - 5) * 0.5f, 1, lab[k], C(255, 255, 255));
+        snprintf(buf, sizeof(buf), "%d", sv);
+        draw_text(x + 8 + bw - 3 - text_w(buf, 1), yy + (rh - 5) * 0.5f, 1, buf, C(255, 255, 255));
+    }
+}
+
 static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
+    if (state == ST_INTRO) { draw_intro_overlay(me, vx, vy, vw, vh); return; }
     Fighter *L = &F[me];
     int myTeam = teamOf[me];
     int big = vw >= 500;
@@ -2814,9 +2936,9 @@ static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
         float cxr = vx + vw * 0.5f;
         if (state == ST_COUNT) {
             snprintf(buf, sizeof(buf), "%d", (int)ceilf(stT));
-            draw_text_c(cxr, cyr, big ? 10 : 8, buf, C(255, 255, 255));
+            draw_text_outline_c(cxr, cyr, big ? 12 : 9, buf, C(235, 25, 35), C(255, 255, 255));
         } else if (state == ST_FIGHT && fightMsgT > 0) {
-            draw_text_c(cxr, cyr, big ? 7 : 5, "ROYALE!", C(255, 220, 60));
+            draw_text_outline_c(cxr, cyr, big ? 10 : 7, "GO!", C(235, 25, 35), C(255, 255, 255));
         } else if (state == ST_FIGHT && F[me].hp <= 0.0f) {
             draw_text_c(cxr, cyr, big ? 5 : 4, "ELIMINADO", C(255, 90, 80));
             snprintf(buf, sizeof(buf), "PUESTO %d", placeOf[me]);
@@ -2853,9 +2975,9 @@ static void draw_fight_hud(int me, float vx, float vy, float vw, float vh) {
     float cx = vx + vw * 0.5f;
     if (state == ST_COUNT) {
         snprintf(buf, sizeof(buf), "%d", (int)ceilf(stT));
-        draw_text_c(cx, cy, big ? 10 : 8, buf, C(255, 255, 255));
+        draw_text_outline_c(cx, cy, big ? 12 : 9, buf, C(235, 25, 35), C(255, 255, 255));
     } else if (state == ST_FIGHT && fightMsgT > 0) {
-        draw_text_c(cx, cy, big ? 7 : 5, "PELEA!", C(255, 220, 60));
+        draw_text_outline_c(cx, cy, big ? 10 : 7, "GO!", C(235, 25, 35), C(255, 255, 255));
     } else if (state == ST_RNDEND) {
         draw_text_c(cx, cy, big ? 8 : 6, koEnd ? "KO!" : "TIEMPO", C(255, 70, 60));
         if (roundWinner >= 0) {
@@ -3673,6 +3795,24 @@ static void render_view(int me, int vx, int vy, int vw, int vh) {
     camState[me].y += (want.y - camState[me].y) * 0.12f;
     camState[me].z += (want.z - camState[me].z) * 0.12f;
     cam_setup(camState[me], v3((a->x + b->x) * 0.5f, 1.0f, (a->z + b->z) * 0.5f));
+    if (state == ST_INTRO) {                      // tomas de la intro: un luchador a la vez y luego VS
+        int ii = introOrder[introIdx];
+        float u = introT / introDur[introIdx];
+        V3 ipos, itar;
+        if (ii >= 0) {
+            const Fighter *fi = &F[ii];
+            float ang = fi->yaw + (u - 0.5f) * 0.8f;
+            ipos = v3(fi->x + sinf(ang) * 3.6f + cosf(ang) * 0.8f, 1.75f, fi->z + cosf(ang) * 3.6f - sinf(ang) * 0.8f);
+            itar = v3(fi->x - cosf(ang) * 0.55f, 1.35f, fi->z + sinf(ang) * 0.55f);
+        } else {
+            float ang = u * 0.6f;
+            ipos = v3(sinf(ang) * 9.0f, 3.4f, -cosf(ang) * 9.0f);
+            itar = v3(0, 1.2f, 0);
+        }
+        cam_setup(ipos, itar);
+        camState[me] = ipos;
+        camInit[me] = 1;
+    }
 
     draw_ring(curClass);
     boxLayer = LY_OBJ;
@@ -3725,7 +3865,9 @@ static const char *TIPS[] = {
     "GUARDA TU PROGRESO EN EL BANCO O EN ESTE MENU",
     "EL BANCO DA 10% DE INTERES DESPUES DE CADA PELEA",
     "PRACTICA TODAS LAS HABILIDADES EN EL ENTRENAMIENTO",
-    "START CON UN SEGUNDO CONTROL ACTIVA EL MODO 2 JUGADORES"};
+    "START CON UN SEGUNDO CONTROL ACTIVA EL MODO 2 JUGADORES",
+    "PRESIONA X PARA SALTAR LA INTRO DE LA PELEA",
+    "LA ANIMACION QUE EQUIPAS ES TU INTRO EN CADA PELEA"};
 #define N_TIPS ((int)(sizeof(TIPS) / sizeof(TIPS[0])))
 
 // texto inclinado (cursiva) con borde: para el logo y los titulos
